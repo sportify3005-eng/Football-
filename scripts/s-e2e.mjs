@@ -1,0 +1,20 @@
+import { chromium } from 'playwright';
+const b = await chromium.launch({ args: ['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--ignore-gpu-blocklist','--autoplay-policy=no-user-gesture-required'] });
+const pg = await b.newPage({ viewport: { width: 1280, height: 720 } });
+const errs = [];
+pg.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') errs.push(m.text().slice(0,600)); });
+pg.on('pageerror', (e) => errs.push(e.stack));
+await pg.goto('http://localhost:4173');
+await pg.getByText('PLAY MATCH').waitFor({ timeout: 120000 });
+await pg.getByText('HOW TO PLAY').click(); await pg.waitForTimeout(800); await pg.screenshot({ path: 'shots/e1.png' });
+await pg.getByText('GOT IT').click();
+await pg.getByText('PLAY MATCH').click(); await pg.waitForTimeout(1500);
+await pg.getByText('FACE CLOSE-UP').click(); await pg.waitForTimeout(2500); await pg.screenshot({ path: 'shots/e2.png' });
+await pg.getByText('KICK OFF!').click();
+await pg.waitForTimeout(6000); await pg.screenshot({ path: 'shots/e3.png' });
+await pg.keyboard.press('KeyK'); await pg.waitForFunction(() => window.__game.screen === 'play', null, { timeout: 120000 }); await pg.waitForTimeout(3000);
+for (let i = 0; i < 6; i++) { await pg.keyboard.down('KeyD'); await pg.keyboard.press('KeyJ'); await pg.waitForTimeout(900); await pg.keyboard.up('KeyD'); }
+await pg.screenshot({ path: 'shots/e4.png' });
+console.log(await pg.evaluate(() => { const g = window.__game; return JSON.stringify({ screen: g.screen, audio: g.sound.ctx?.state, swiftshaderFps: Math.round(g.fps), pr: g.pipe.pixelRatio }); }));
+console.log([...new Set(errs)].slice(0,6).join('\n') || 'no console errors');
+await b.close();
