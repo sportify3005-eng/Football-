@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 import { Hero, Team } from './heroes';
-import { ARM_A, B, bodyMaterial, buildBodyGeometry, buildHands, makeBones, makeRig, Rig } from './body';
+import { ARM_A, B, bodyMaterial, buildBodyGeometry, buildHands, HandShape, makeBones, makeRig, Rig } from './body';
 import { Expression, faceMaterial, hairGeometry, headGeometry, paintFace } from './head';
 import { ClothUniforms, outlineMaterial, ROW, shadowMaterial, toonMaterial } from '../render/materials';
 import { CLIPS, ClipName, gait, I, lerpPose, makePose, Pose, sampleClip, strideLength } from '../anim/pose';
+
+const ARM_CH = [I.las, I.laa, I.lel, I.lat, I.ras, I.raa, I.rel, I.rat, I.lpf, I.rpf];
+export const handsFor = (clip: string | null): 'relax' | 'fist' | 'point' =>
+  clip === 'celeb_skypoint' ? 'point' : clip === 'celeb_roar' || clip === 'celeb_flex' || clip === 'celeb_kneeslide' || clip === 'celeb_backflip' ? 'fist' : 'relax';
 
 const geoCache = new Map<string, THREE.BufferGeometry>();
 const cached = (key: string, make: () => THREE.BufferGeometry) => {
@@ -66,6 +70,13 @@ export class Character {
   private sway = new THREE.Vector3();
   private swayV = new THREE.Vector3();
   private lod = 0;
+  private handMeshes: THREE.SkinnedMesh[] = [];
+  private handShape = '';
+  /** extreme vertices per bone, used to keep every part of the body above the turf */
+  private support: { bone: THREE.Object3D; pts: Float32Array }[] = [];
+  private hold = 0;
+  private stepT = 0;
+  private stepAmp = 0;
 
   constructor(public hero: Hero, public team: Team, public keeper: boolean, hiCell = 0.0105) {
     const rig = (this.rig = makeRig(hero));
@@ -102,9 +113,11 @@ export class Character {
     const sh = skinned(this.loGeo, shadow, 2);
     this.shadows.push(sh);
 
-    const hands = cached(`${key}:hands`, () => buildHands(hero, team, rig, keeper));
-    skinned(hands, toonMaterial({ vertexColors: true, row: ROW.skin, rim: 0.4, rimColor: 0xffdcb8 }));
-    skinned(hands, outlineMaterial(0x43142a, 0.9));
+    const hands = cached(`${key}:hands:relax`, () => buildHands(hero, team, rig, keeper));
+    this.handMeshes = [
+      skinned(hands, toonMaterial({ vertexColors: true, row: ROW.skin, rim: 0.4, rimColor: 0xffdcb8 })),
+      skinned(hands, outlineMaterial(0x43142a, 0.9)),
+    ];
 
     // head
     const head = this.bones[B.head];
@@ -128,8 +141,64 @@ export class Character {
       m.frustumCulled = false;
       this.headG.add(m);
     }
-    this.setFace('neutral', false);
     this.headG.scale.setScalar(hero.id === 'pip' ? 1.09 : hero.id === 'juno' ? 1.04 : hero.bulk > 1.15 ? 0.97 : 1);
+    this.setFace('neutral', false);
+
+    // ground-contact hull: per bone, the vertices furthest out along 26 directions
+    const hull = (bone: THREE.Object3D, verts: THREE.Vector3[]) => {
+      const keep = new Set<THREE.Vector3>();
+      for (let x = -1; x <= 1; x++)
+        for (let y = -1; y <= 1; y++)
+          for (let z = -1; z <= 1; z++) {
+            if (!x && !y && !z) continue;
+            let best = verts[0], bd = -1e9;
+            for (const v of verts) {
+              const d = v.x * x + v.y * y + v.z * z;
+              if (d > bd) { bd = d; best = v; }
+            }
+            if (best) keep.add(best);
+          }
+      this.support.push({ bone, pts: new Float32Array([...keep].flatMap((v) => [v.x, v.y, v.z])) });
+    };
+    const perBone: THREE.Vector3[][] = rig.joints.map(() => []);
+    for (const g of [this.loGeo, hands]) {
+      const pos = g.getAttribute('position'), si = g.getAttribute('skinIndex');
+      for (let i = 0; i < pos.count; i++) {
+        const bi = si.getX(i);
+        const j = rig.joints[bi];
+        perBone[bi].push(new THREE.Vector3(pos.getX(i) - j[0], pos.getY(i) - j[1], pos.getZ(i) - j[2]));
+      }
+    }
+    perBone.forEach((verts, i) => verts.length && hull(this.bones[i], verts));
+    for (const g of [hg, hairG]) {
+      const pos = g.getAttribute('position');
+      hull(this.headG, Array.from({ length: pos.count }, (_, i) => new THREE.Vector3().fromBufferAttribute(pos, i)));
+    }
+  }
+
+  setHands(shape: 'relax' | 'fist' | 'point') {
+    if (this.keeper || shape === this.handShape) return;
+    this.handShape = shape;
+    const shapes: [HandShape, HandShape] = shape === 'point' ? ['relax', 'point'] : [shape, shape];
+    const g = cached(`${this.hero.id}:hands:${shape}`, () => buildHands(this.hero, this.team, this.rig, false, shapes));
+    for (const m of this.handMeshes) m.geometry = g;
+  }
+
+  /** position of a glove, boot, or the point between both gloves, relative to the character root */
+  limbOffset(limb: 'lHand' | 'rHand' | 'lFoot' | 'rFoot' | 'gloves', out: THREE.Vector3) {
+    out.set(0, 0, 0);
+    if (limb === 'lFoot' || limb === 'rFoot') {
+      const foot = this.bones[B[limb]];
+      foot.updateWorldMatrix(true, false);
+      return out.set(0, -0.04, 0.08).applyMatrix4(foot.matrixWorld).sub(this.root.position);
+    }
+    const sides = limb === 'gloves' ? [1, -1] : limb === 'lHand' ? [1] : [-1];
+    for (const s of sides) {
+      const hand = this.bones[s > 0 ? B.lHand : B.rHand];
+      hand.updateWorldMatrix(true, false);
+      out.add(v4.set(s * Math.sin(ARM_A) * 0.085, -Math.cos(ARM_A) * 0.085, 0.03).applyMatrix4(hand.matrixWorld));
+    }
+    return out.multiplyScalar(1 / sides.length).sub(this.root.position);
   }
 
   /** body language: bruisers stand wide with arms out, lean runners stay narrow and light */
@@ -188,7 +257,7 @@ export class Character {
   /**
    * speed: world m/s; local direction (dx,dz) relative to facing.
    */
-  animate(dt: number, speed: number, dx: number, dz: number, opts: { dribble?: boolean; ready?: boolean; keeper?: boolean; turn?: number; ballLocal?: THREE.Vector3 | null; footL?: boolean } = {}) {
+  animate(dt: number, speed: number, dx: number, dz: number, opts: { dribble?: boolean; ready?: boolean; keeper?: boolean; turn?: number; ballLocal?: THREE.Vector3 | null; holding?: boolean } = {}) {
     const sp = speed / this.rig.scale;
     const moving = sp > 0.35;
     const mode = this.clip ? 'clip' : moving ? 'run' : opts.ready ? 'ready' : 'idle';
@@ -220,7 +289,15 @@ export class Character {
           T[I.rfz] += (THREE.MathUtils.clamp((b.z - 0.16) / s, -0.1, 0.6) - T[I.rfz]) * w;
         }
       }
-      if (!c.loop && this.clipTime >= c.dur) this.stopClip();
+      // celebrations hold their final pose and keep breathing
+      const holds = this.clip.startsWith('celeb') || this.clip === 'dejected';
+      if (holds && this.clipTime > c.dur - 0.2) {
+        const b = Math.sin((this.clipTime - c.dur) * 4.2);
+        T[I.sp] += b * 0.022;
+        T[I.np] -= b * 0.018;
+        T[I.hy] += b * 0.006;
+      }
+      if (!c.loop && !holds && this.clipTime >= c.dur) this.stopClip();
     } else if (mode === 'run') {
       sampleClip(CLIPS.idle, 0, T);
       gait(T, sp, this.phase, dx, dz, !!opts.dribble);
@@ -228,6 +305,16 @@ export class Character {
     } else {
       sampleClip(mode === 'ready' ? (opts.keeper ? CLIPS.gkReady : CLIPS.ready) : CLIPS.idle, this.idleT, T);
       this.stance(T);
+      // turning on the spot takes little steps instead of spinning on glued boots
+      const turning = THREE.MathUtils.clamp((Math.abs(opts.turn ?? 0) - 1.5) / 5, 0, 1);
+      this.stepAmp += (turning - this.stepAmp) * Math.min(1, dt * 10);
+      if (this.stepAmp > 0.01) {
+        this.stepT += dt * 13;
+        const st = Math.sin(this.stepT);
+        T[I.lfy] += Math.max(0, st) * 0.085 * this.stepAmp;
+        T[I.rfy] += Math.max(0, -st) * 0.085 * this.stepAmp;
+        T[I.hy] -= 0.025 * this.stepAmp;
+      }
     }
     if (!this.clip) {
       // lean into acceleration, sit back and brace to stop
@@ -237,6 +324,12 @@ export class Character {
       T[I.lfz] += brake * 0.3;
       T[I.laa] += brake * 0.5;
       T[I.raa] += brake * 0.5;
+    }
+    // a keeper carrying the ball keeps it cradled while standing or walking
+    this.hold += ((opts.holding && !this.clip ? 1 : 0) - this.hold) * Math.min(1, dt * 14);
+    if (this.hold > 0.001) {
+      const end = CLIPS.catch.keys[CLIPS.catch.keys.length - 1].p;
+      for (const ch of ARM_CH) T[ch] += (end[ch] - T[ch]) * this.hold;
     }
     if (this.blend < 1) {
       this.blend = Math.min(1, this.blend + dt / this.blendDur);
@@ -272,13 +365,17 @@ export class Character {
       v1.set(s * Math.sin(ARM_A), -Math.cos(ARM_A), 0);
       v2.copy(v1).applyQuaternion(q2);
       q3.setFromAxisAngle(v2, -s * tw);
-      b[up].quaternion.copy(q3).multiply(q2);
-      // shoulders lift with raised arms
-      const raise = Math.max(0, Math.max(ab, Math.abs(sw)) - 1.2);
-      b[up - 1].quaternion.setFromAxisAngle(Za, s * Math.min(0.45, raise * 0.3));
+      q3.multiply(q2);
+      // the collarbone shares the lift so the ball-and-socket never has to fold on itself
+      const elev = Math.acos(THREE.MathUtils.clamp(-v2.y, -1, 1));
+      const lift = s * THREE.MathUtils.clamp((elev - 1.25) * 0.36, 0, 0.55);
+      b[up - 1].quaternion.setFromAxisAngle(Za, lift);
+      b[up].quaternion.setFromAxisAngle(Za, -lift).multiply(q3);
       v2.crossVectors(v1, Za).normalize();
       b[up + 1].quaternion.setFromAxisAngle(v2, el);
       b[up + 2].quaternion.setFromAxisAngle(v2, el * 0.08);
+      const face = p[s > 0 ? I.lpf : I.rpf];
+      if (face > 0.01) this.facePalm(s, face);
     }
     // legs (IK)
     for (const s of [1, -1]) {
@@ -314,31 +411,45 @@ export class Character {
     }
     b[B.rFoot].scale.set(1, 1, smear);
     b[B.rShin].scale.set(1, smear > 1 ? 1.1 : 1, 1);
-    // Keep diving, low catches, slides, and tilted bodies strictly above the turf (y >= rootY)
-    if (this.keeper || Math.abs(p[I.bp]) > 0.08 || Math.abs(p[I.br]) > 0.08 || p[I.by] < -0.02 || p[I.hy] < -0.15) {
-      this.root.updateMatrixWorld(true);
-      let minY = Infinity;
-      const handPad = this.keeper ? 0.1 : 0.05;
-      const checkBones = [
-        [B.lFoot, rig.ankle], [B.rFoot, rig.ankle],
-        [B.lShin, 0.075], [B.rShin, 0.075],
-        [B.lThigh, 0.09], [B.rThigh, 0.09],
-        [B.hips, 0.105], [B.chest, 0.125],
-        [B.lUpper, 0.075], [B.rUpper, 0.075],
-        [B.lFore, 0.065], [B.rFore, 0.065],
-        [B.lHand, handPad], [B.rHand, handPad],
-        [B.head, 0.14],
-      ] as const;
-      for (const [bi, pad] of checkBones) {
-        b[bi].getWorldPosition(v1);
-        const y = v1.y - pad * rig.scale;
-        if (y < minY) minY = y;
+    this.ground();
+  }
+
+  /** twist the wrist so the palm looks toward the player's forward, within a natural range */
+  private facePalm(s: number, weight: number) {
+    const b = this.bones, up = s > 0 ? B.lUpper : B.rUpper;
+    q1.copy(this.pivot.quaternion)
+      .multiply(b[B.hips].quaternion).multiply(b[B.spine].quaternion).multiply(b[B.chest].quaternion)
+      .multiply(b[up - 1].quaternion).multiply(b[up].quaternion).multiply(b[up + 1].quaternion).multiply(b[up + 2].quaternion);
+    const axis = v1.set(s * Math.sin(ARM_A), -Math.cos(ARM_A), 0);
+    const inward = v4.set(-s * Math.cos(ARM_A), -Math.sin(ARM_A), 0);
+    if (this.keeper) inward.multiplyScalar(0.766).addScaledVector(Za, 0.643);
+    const want = v5.set(0, 0, 1).applyQuaternion(q1.invert());
+    want.addScaledVector(axis, -want.dot(axis));
+    const len = want.length();
+    if (len < 0.05) return;
+    want.divideScalar(len);
+    inward.addScaledVector(axis, -inward.dot(axis)).normalize();
+    const ang = Math.atan2(v3.crossVectors(inward, want).dot(axis), inward.dot(want));
+    q2.setFromAxisAngle(axis, THREE.MathUtils.clamp(ang, -1.9, 1.9) * weight * Math.min(1, len * 2));
+    b[up + 2].quaternion.multiply(q2);
+  }
+
+  /** lift the whole body by exactly as much as its lowest point sits under the turf */
+  private ground() {
+    this.root.updateMatrixWorld(true);
+    let min = Infinity;
+    for (const { bone, pts } of this.support) {
+      const e = bone.matrixWorld.elements;
+      for (let i = 0; i < pts.length; i += 3) {
+        const y = e[1] * pts[i] + e[5] * pts[i + 1] + e[9] * pts[i + 2] + e[13];
+        if (y < min) min = y;
       }
-      const rootY = this.root.position.y;
-      if (minY < rootY) {
-        this.pivot.position.y += (rootY - minY) / (rig.scale || 1);
-        this.pivot.updateMatrixWorld(true);
-      }
+    }
+    // small margin covers the inked outline and blended skin between bones
+    const floor = this.root.position.y + 0.008;
+    if (min < floor) {
+      this.pivot.position.y += (floor - min) / this.rig.scale;
+      this.pivot.updateMatrixWorld(true);
     }
   }
 
@@ -347,6 +458,7 @@ export class Character {
     this.blinkT -= dt;
     if (this.blinkT < -0.11) this.blinkT = 1.6 + Math.random() * 3.5;
     this.setFace(this.expression, this.blinkT < 0 && this.expression !== 'strain');
+    this.setHands(handsFor(this.clip));
     // hair + cloth follow head motion with a damped spring
     this.bones[B.head].updateWorldMatrix(true, false);
     v1.setFromMatrixPosition(this.bones[B.head].matrixWorld);

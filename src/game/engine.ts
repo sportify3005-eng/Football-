@@ -6,13 +6,21 @@ import { Character } from './char/character';
 import { Hero, TEAMS } from './char/heroes';
 import { ClipName, N } from './anim/pose';
 import { Difficulty, dist2, Match, MatchEvent, Player } from './sim/match';
-import { BR, HL, HW } from './sim/ball';
+import { BR, GW, HL, HW } from './sim/ball';
 import { Stadium } from './world/stadium';
 import { makeBall, makeMarker, VFX } from './world/vfx';
 import { Sound } from './audio';
 import { Input } from './input';
 
 export type Screen = 'loading' | 'menu' | 'select' | 'gallery' | 'intro' | 'play' | 'paused' | 'halftime' | 'results';
+
+export type CameraMode = 'wide' | 'broadcast' | 'end' | 'overhead';
+export const CAMERA_MODES: { id: CameraMode; label: string }[] = [
+  { id: 'wide', label: 'WIDE' },
+  { id: 'broadcast', label: 'CLOSE' },
+  { id: 'end', label: 'END' },
+  { id: 'overhead', label: 'HIGH' },
+];
 
 export interface HudState {
   score: [number, number];
@@ -27,6 +35,7 @@ export interface HudState {
   defending: boolean;
   replay: boolean;
   cinematic: boolean;
+  cameraMode: CameraMode;
 }
 export interface Card { kind: 'banner' | 'goal' | 'super' | 'intro' | 'replay'; text: string; sub?: string; color?: string; color2?: string; num?: number; id: number }
 export interface Results {
@@ -86,6 +95,21 @@ export class Engine {
   private recN = 0;
   private recHead = 0;
   private replay: { from: number; to: number; t: number; angle: number } | null = null;
+  cameraMode: CameraMode = 'wide';
+  private skipReq = false;
+
+  cycleCamera() {
+    const idx = CAMERA_MODES.findIndex((m) => m.id === this.cameraMode);
+    const next = CAMERA_MODES[(idx + 1) % CAMERA_MODES.length];
+    this.cameraMode = next.id;
+    this.sound.ui('move');
+    this.hudT = 0;
+  }
+
+  skipCinematic() {
+    this.skipReq = true;
+    this.sound.ui('back');
+  }
   private lastOwnerTeam = -1;
   private autoSwitchCd = 0;
   private disposed = false;
@@ -99,11 +123,14 @@ export class Engine {
   private sphere = new THREE.Sphere(new THREE.Vector3(), 2);
   fps = 60;
   private onResize = () => this.pipe.resize(window.innerWidth, window.innerHeight);
+  /** switching tab or app mid-match pauses instead of letting the clock run */
+  private onHide = () => { if (document.hidden) this.pause(true); };
 
   constructor(canvas: HTMLCanvasElement, private cb: Callbacks) {
     this.pipe = new Pipeline(canvas);
     this.onResize();
     window.addEventListener('resize', this.onResize);
+    document.addEventListener('visibilitychange', this.onHide);
     const sh = new THREE.Mesh(
       new THREE.CircleGeometry(BR * 1.25, 20),
       new THREE.ShaderMaterial({
@@ -154,6 +181,7 @@ export class Engine {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     window.removeEventListener('resize', this.onResize);
+    document.removeEventListener('visibilitychange', this.onHide);
     this.input.dispose();
     this.sound.dispose();
     this.pipe.renderer.dispose();
@@ -299,7 +327,7 @@ export class Engine {
       box = 1;
       this.introT += dt;
       this.intro();
-      if (this.introT > 0.4 && this.input.anyPressed()) this.endIntro();
+      if (this.skipReq || (this.introT > 0.4 && this.input.anyPressed())) { this.skipReq = false; this.endIntro(); }
       else if (this.introT > 7.6) this.endIntro();
     } else if (this.screen === 'play') {
       if (this.input.pressed('pause')) { this.setScreen('paused'); this.sound.ui('back'); }
@@ -312,7 +340,8 @@ export class Engine {
       simDt = 0;
       box = 1; dim = 1; speedLines = 0.9;
       if (Math.random() < 0.7) this.vfx.aura(s.player!.pos, s.player!.hero.element, s.player!.hero.element2, 1.3);
-      if (s.t > 1.9 || (s.t > 0.25 && this.input.anyPressed())) {
+      if (s.t > 1.9 || this.skipReq || (s.t > 0.25 && this.input.anyPressed())) {
+        this.skipReq = false;
         this.seq = null;
         this.card(null);
         s.player!.char.stopClip(0.05);
@@ -430,6 +459,9 @@ export class Engine {
       else m.buffer = null;
     };
     const defending = oppHas && m.phase === 'play';
+    // on defence both action buttons mean "win it"; match picks standing tackle or slide by distance
+    m.secondPress = defending && inp.held('through');
+    m.gkRush = defending && inp.held('lob');
     if (inp.pressed('pass')) send(defending ? 'tackle' : 'pass', 0.35);
     if (inp.pressed('through') && !defending) send('through', 0.4);
     if (inp.pressed('lob') && !defending) send('lob', 0.5);
@@ -440,7 +472,7 @@ export class Engine {
         this.card({ kind: 'banner', text: user.hero.ability.kind === 'wall' || user.hero.ability.kind === 'keeper' ? 'NOT YET' : 'GET THE BALL FIRST', sub: user.hero.ability.name }, 1);
     }
     if (inp.pressed('shoot')) {
-      if (defending) send('slide', 0.5);
+      if (defending) send('tackle', 0.5);
       else this.charge = 0;
     }
     if (this.charge >= 0) {
@@ -508,14 +540,16 @@ export class Engine {
           if (!quiet) s.post(e.speed);
           this.vfx.burst(e.pos, 0xfff3a0, 14, 8, 1, 0.4);
           this.shake = 0.5;
+          this.stadium.postHit(e.pos, e.speed);
+          this.vfx.ring(e.pos, 0xffffff, 1.4, 0.25);
           this.stadium.cheer(0.9);
           if (!quiet) { s.cheer(0.9); this.card({ kind: 'banner', text: 'OFF THE WOODWORK!' }, 1.3); }
           break;
         case 'net': if (!quiet) s.net(); this.stadium.netHit(e.pos, e.speed); break;
         case 'whistle': if (!quiet) s.whistle(e.kind); break;
         case 'save':
-          if (!quiet) { s.save(); this.card({ kind: 'banner', text: e.catch ? 'GREAT CATCH!' : 'WHAT A SAVE!', sub: e.keeper.hero.name }, 1.2); }
-          this.vfx.ink(e.pos, e.keeper.hero.element, 1.1);
+          if (!quiet) { s.save(e.catch); this.card({ kind: 'banner', text: e.catch ? 'GREAT CATCH!' : 'WHAT A SAVE!', sub: e.keeper.hero.name }, 1.2); }
+          this.vfx.ink(e.pos, e.keeper.hero.element, 0.7);
           this.stadium.cheer(0.8);
           this.shake = 0.3;
           this.vfx.trailPower = 0;
@@ -524,7 +558,7 @@ export class Engine {
           if (!quiet) { s.tackle(); if (e.slide) s.slide(); }
           this.vfx.ink(e.pos.clone().setY(0.4), 0xffffff, 0.7);
           this.vfx.grass(e.pos, 16);
-          if (e.slide) this.shake = 0.25;
+          this.shake = Math.max(this.shake, e.slide ? 0.25 : 0.14);
           break;
         case 'chance': this.stadium.cheer(0.65); if (!quiet) s.cheer(0.6); break;
         case 'grass': this.vfx.grass(e.pos, e.amount); break;
@@ -552,7 +586,7 @@ export class Engine {
           const team = TEAMS[e.team];
           this.stadium.cheer(1.4);
           this.vfx.confetti(v.set(Math.sign(m.ball.pos.x) * (HL - 7), 0, 0), [team.shirt, team.accent, 0xffffff]);
-          this.vfx.ink(m.ball.pos, e.scorer?.hero.element ?? 0xffffff, 2);
+          this.vfx.ink(m.ball.pos, e.scorer?.hero.element ?? 0xffffff, 1.15);
           this.shake = 1;
           if (quiet) break;
           s.goal();
@@ -616,8 +650,9 @@ export class Engine {
       this.pipe.fx.flash = 0.9;
       this.card({ kind: 'replay', text: 'REPLAY', sub: 'press any button to skip' });
     }
-    const skip = s.t > 1.8 && this.input.anyPressed();
+    const skip = this.skipReq || (s.t > 1.8 && this.input.anyPressed());
     if (skip || (s.t > 4.6 && !this.replay)) {
+      this.skipReq = false;
       this.replay = null;
       this.seq = null;
       this.card(null);
@@ -699,8 +734,8 @@ export class Engine {
       const near = Math.hypot(rx, rz);
       const ready = p.keeper ? near < 22 : !!m.owner && m.owner.team !== p.team && near < 6;
       if (!p.action && !p.celebrating && this.seq?.kind !== 'super') c.expression = p.stamina < 0.25 || p.dashT > 0 ? 'strain' : near < 8 ? 'focus' : 'neutral';
-      else if (p.action && ['shot', 'finesse', 'slide', 'dive', 'diveLow', 'handReach', 'tipHigh', 'kickSave', 'fall', 'stumble', 'tackle'].includes(p.action.type)) c.expression = 'strain';
-      c.animate(dt, sp, dx, dz, { dribble: m.owner === p, ready, keeper: p.keeper, turn: p.turnRate, ballLocal: near < 2.5 ? local : null });
+      else if (p.action && ['shot', 'finesse', 'slide', 'dive', 'diveLow', 'handReach', 'tipHigh', 'kickSave', 'parry', 'fall', 'stumble', 'tackle'].includes(p.action.type)) c.expression = 'strain';
+      c.animate(dt, sp, dx, dz, { dribble: m.owner === p, ready, keeper: p.keeper, turn: p.turnRate, ballLocal: near < 2.5 ? local : null, holding: m.keeperHold === p });
       const flying = this.seq?.kind === 'super' && this.seq.player === p;
       c.setGlow(flying || p.dashT > 0 || p.superKeeperT > 0 || (m.meter[p.team] >= 100 && p === m.controlled) ? 1 : 0);
       if ((p.dashT > 0 || p.superKeeperT > 0) && Math.random() < 0.6) this.vfx.aura(p.pos, p.hero.element, p.hero.element2);
@@ -818,24 +853,61 @@ export class Engine {
       fov = 34;
       rate = prevJump(this.seq.t) ? 100 : 6;
     } else {
-      // broadcast follow: ball leads, controlled player kept in frame
+      // Wide broadcast follow: eliminates blind spots across wings, boxes & aerial balls
       const c = m.controlled;
-      let tx = b.x + THREE.MathUtils.clamp(m.ball.vel.x * 0.22, -4, 4);
-      let tz = b.z + THREE.MathUtils.clamp(m.ball.vel.z * 0.12, -2, 2);
+      const bvx = m.ball.vel.x, bvz = m.ball.vel.z;
+      const ballSpd = Math.hypot(bvx, bvz);
+      let tx = b.x + THREE.MathUtils.clamp(bvx * 0.34, -6.5, 6.5);
+      let tz = b.z * 0.76 + THREE.MathUtils.clamp(bvz * 0.18, -2.8, 2.8);
+      // Slight look-ahead toward attacking goal when holding possession
+      if (m.owner && m.owner.team === 0 && m.humanTeam === 0) {
+        tx += m.dirOf(0) * 2.4;
+      }
       let spread = 0;
       if (c && m.humanTeam === 0) {
         const d = dist2(c.pos, b);
-        const k = THREE.MathUtils.clamp(d / 30, 0, 0.45);
+        const k = THREE.MathUtils.clamp(d / 28, 0, 0.42);
         tx += (c.pos.x - b.x) * k;
-        tz += (c.pos.z - b.z) * k;
-        spread = Math.min(1, d / 18);
+        tz += (c.pos.z - b.z) * k * 0.7;
+        spread = Math.min(1, d / 16);
       }
-      tx = THREE.MathUtils.clamp(tx, -HL + 8, HL - 8);
-      tz = THREE.MathUtils.clamp(tz, -HW + 3.5, HW - 4.5);
-      const dist = (1 + spread * 0.22) * wide;
-      look.set(tx, 0.6, tz - 0.6);
-      pos.set(tx * 0.94, 8.4 * dist, tz + 13.4 * dist);
-      if (this.seq?.kind === 'goal') { pos.set(b.x * 0.75, 4.5, b.z + 12); look.set(b.x, 1.2, b.z); rate = 6; }
+      // Pull back smoothly for high balls, fast long passes & wide player separation
+      const airZoom = THREE.MathUtils.clamp((b.y - 0.8) / 5, 0, 0.22);
+      const speedZoom = THREE.MathUtils.clamp((ballSpd - 10) / 28, 0, 0.22);
+      const zoom = Math.min(0.45, spread * 0.28 + airZoom + speedZoom);
+      const dist = (1 + zoom) * wide;
+      const ly = 0.55 + Math.min(1.2, b.y * 0.18);
+      if (this.cameraMode === 'broadcast') {
+        tx = THREE.MathUtils.clamp(tx, -HL + 7.5, HL - 7.5);
+        tz = THREE.MathUtils.clamp(tz, -HW + 3.5, HW - 4.5);
+        fov = 33 + zoom * 7;
+        look.set(tx, ly, tz * 0.9 - 0.25);
+        pos.set(tx * 0.94, 8.2 * dist, tz * 0.85 + 14.2 * dist);
+        rate = 5.5;
+      } else if (this.cameraMode === 'end') {
+        const dir = m.dirOf(0);
+        tx = THREE.MathUtils.clamp(tx, -HL + 6, HL - 6);
+        tz = THREE.MathUtils.clamp(tz, -HW + 2.5, HW - 2.5);
+        fov = 42 + zoom * 6;
+        look.set(tx + dir * 4.5, ly + 0.15, tz * 0.78);
+        pos.set(tx - dir * 16.5 * dist, 9.5 * dist, tz * 0.65);
+        rate = 5.2;
+      } else if (this.cameraMode === 'overhead') {
+        tx = THREE.MathUtils.clamp(tx, -HL + 10, HL - 10);
+        tz = THREE.MathUtils.clamp(tz, -HW + 6, HW - 6);
+        fov = 44 + zoom * 4;
+        look.set(tx * 0.85, 0, tz * 0.75);
+        pos.set(tx * 0.75, 23.5 * dist, tz * 0.55 + 13.5 * dist);
+        rate = 4.8;
+      } else {
+        fov = 38 + zoom * 10;
+        tx = THREE.MathUtils.clamp(tx, -HL + 9, HL - 9);
+        tz = THREE.MathUtils.clamp(tz, -HW + 4.5, HW - 5.5);
+        look.set(tx, ly, tz * 0.85 - 0.4);
+        pos.set(tx * 0.88, 11.8 * dist, tz * 0.72 + 19.5 * dist);
+        rate = 5.8;
+      }
+      if (this.seq?.kind === 'goal') { pos.set(b.x * 0.75, 4.5, b.z + 12); look.set(b.x, 1.2, b.z); fov = 34; rate = 6; }
     }
     const k = 1 - Math.exp(-rate * dt);
     this.camPos.lerp(pos, k);
@@ -970,20 +1042,30 @@ export class Engine {
       const c = this.radar.getContext('2d')!;
       const W = this.radar.width, H = this.radar.height;
       c.clearRect(0, 0, W, H);
-      c.strokeStyle = 'rgba(255,255,255,.45)';
+      const X = (x: number) => 8 + ((x + HL) / (2 * HL)) * (W - 16);
+      const Z = (z: number) => 8 + ((z + HW) / (2 * HW)) * (H - 16);
+      // mown stripes and crisp markings
+      c.fillStyle = 'rgba(255,255,255,.045)';
+      for (let i = 0; i < 14; i += 2) c.fillRect(8 + (i * (W - 16)) / 14, 8, (W - 16) / 14, H - 16);
+      c.strokeStyle = 'rgba(255,255,255,.5)';
       c.lineWidth = 2;
-      c.strokeRect(6, 6, W - 12, H - 12);
-      c.beginPath(); c.moveTo(W / 2, 6); c.lineTo(W / 2, H - 6); c.stroke();
+      c.strokeRect(8, 8, W - 16, H - 16);
+      c.beginPath(); c.moveTo(W / 2, 8); c.lineTo(W / 2, H - 8); c.stroke();
       c.beginPath(); c.arc(W / 2, H / 2, H * 0.14, 0, 7); c.stroke();
-      const X = (x: number) => 6 + ((x + HL) / (2 * HL)) * (W - 12);
-      const Z = (z: number) => 6 + ((z + HW) / (2 * HW)) * (H - 12);
+      for (const s of [-1, 1]) {
+        c.strokeRect(Math.min(X(s * HL), X(s * (HL - 8.5))), Z(-9.5), X(8.5) - X(0), Z(9.5) - Z(-9.5));
+        c.fillStyle = 'rgba(255,255,255,.85)';
+        c.fillRect(s < 0 ? 2 : W - 8, Z(-GW), 6, Z(GW) - Z(-GW));
+      }
+      c.lineWidth = 2.5;
       for (const p of m.players) {
-        c.fillStyle = p.team === 0 ? '#ff3b5c' : '#35c8ff';
-        c.beginPath(); c.arc(X(p.pos.x), Z(p.pos.z), p === m.controlled ? 7 : 5, 0, 7); c.fill();
-        if (p === m.controlled) { c.strokeStyle = '#ffe23a'; c.lineWidth = 3; c.stroke(); }
+        const me = p === m.controlled;
+        c.fillStyle = me ? '#c8ff1f' : p.team === 0 ? (p.keeper ? '#ffa21f' : '#ff3b5c') : p.keeper ? '#3ee6a8' : '#35c8ff';
+        c.strokeStyle = '#07060f';
+        c.beginPath(); c.arc(X(p.pos.x), Z(p.pos.z), me ? 7.5 : 6, 0, 7); c.fill(); c.stroke();
       }
       c.fillStyle = '#fff';
-      c.beginPath(); c.arc(X(m.ball.pos.x), Z(m.ball.pos.z), 4, 0, 7); c.fill();
+      c.beginPath(); c.arc(X(m.ball.pos.x), Z(m.ball.pos.z), 4.5, 0, 7); c.fill(); c.stroke();
     }
     this.hudT -= dt;
     if (this.hudT > 0) return;
@@ -1006,6 +1088,7 @@ export class Engine {
       defending: (!!m.owner && m.owner.team === 1) || (!!m.keeperHold && m.keeperHold.team === 1),
       replay: !!this.replay,
       cinematic: !!this.seq || !!this.replay,
+      cameraMode: this.cameraMode,
     });
   }
 

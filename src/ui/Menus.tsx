@@ -70,8 +70,11 @@ export function Controls() {
   const rows: { action: string; tag?: 'atk' | 'def' | 'sp'; kb: string; pad: string; touch: string }[] = [
     { action: 'Move', kb: 'WASD / Arrows', pad: 'Left stick', touch: 'Drag left side' },
     { action: 'Sprint', kb: 'Shift', pad: 'RT', touch: 'SPRINT' },
-    { action: 'Pass · Tackle', tag: 'atk', kb: 'J', pad: 'A', touch: 'PASS' },
-    { action: 'Shoot (hold) · Slide', tag: 'atk', kb: 'K', pad: 'B', touch: 'SHOOT' },
+    { action: 'Pass', tag: 'atk', kb: 'J', pad: 'A', touch: 'PASS' },
+    { action: 'Shoot (hold)', tag: 'atk', kb: 'K', pad: 'B', touch: 'SHOOT' },
+    { action: 'Tackle · slides from range', tag: 'def', kb: 'J / K', pad: 'A / B', touch: 'TACKLE' },
+    { action: 'Second defender (hold)', tag: 'def', kb: 'L', pad: 'Y', touch: '2ND DEF' },
+    { action: 'Keeper rush (hold)', tag: 'def', kb: 'I', pad: 'X', touch: 'Double-tap 2ND DEF' },
     { action: 'Finesse shot', tag: 'atk', kb: 'O + K', pad: 'RB + B', touch: 'CURL + SHOOT' },
     { action: 'Through ball', tag: 'atk', kb: 'L', pad: 'Y', touch: 'THRU' },
     { action: 'Lob / cross', tag: 'atk', kb: 'I', pad: 'X', touch: 'LOB' },
@@ -176,7 +179,7 @@ export function HeroSelect({ engine, click, level, setLevel }: Props) {
           <p>{h.ability.desc}</p>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <div className="info-actions">
           <button className="btn small ghost" onClick={click(() => { engine.viewerFace(!face); setFace(!face); })}>
             {face ? 'FULL BODY' : 'FACE VIEW'}
           </button>

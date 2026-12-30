@@ -58,6 +58,7 @@ export class VFX {
           if (s == 0) { if (r > 1.0) discard; if (r < 0.55) col = mix(col, vec3(1.0), 0.6); }
           else if (s == 1) { float d = pow(abs(p.x), 0.55) + pow(abs(p.y), 0.55); if (d > 1.0) discard; if (d < 0.7) col = vec3(1.0); }
           else if (s == 2) { float edge = 0.55 + 0.28 * sin(a * 7.0) * sin(a * 3.0 + 1.0) + 0.14 * sin(a * 13.0); if (r > edge) discard; }
+          else if (s == 6) { float edge = 0.62 + 0.26 * sin(a * 7.0) * sin(a * 3.0 + 1.0) + 0.12 * sin(a * 13.0); if (r > edge || r < 0.44 + 0.08 * sin(a * 5.0)) discard; }
           else if (s == 3) { float w = (1.0 - p.y) * 0.42 * (1.0 - smoothstep(-1.0, -0.6, -p.y) * 0.0); w *= smoothstep(-1.0, -0.45, p.y) ; float x = p.x + sin(p.y * 4.0) * 0.18 * (p.y + 1.0); if (abs(x) > w) discard; if (abs(x) < w * 0.45 && p.y < 0.2) col = mix(col, vec3(1.0), 0.65); }
           else if (s == 4) { if (abs(p.x) > 0.22 * (1.0 - abs(p.y))) discard; }
           else { if (r > 1.0 || r < 0.8) discard; }
@@ -113,9 +114,9 @@ export class VFX {
   }
 
   ink(pos: THREE.Vector3, color: number, scale = 1) {
-    this.add({ x: pos.x, y: pos.y, z: pos.z, size: 1.1 * scale, color: new THREE.Color(0x1a0b2e), shape: 2, life: 0.16 });
+    this.add({ x: pos.x, y: pos.y, z: pos.z, size: 1.05 * scale, color: new THREE.Color(0x1a0b2e), shape: 6, life: 0.14 });
     this.burst(pos, color, Math.round(9 * scale), 7 * scale, 1, 0.34 * scale);
-    this.burst(pos, 0x1a0b2e, Math.round(7 * scale), 5 * scale, 2, 0.22 * scale, 0.3);
+    this.burst(pos, 0x1a0b2e, Math.round(6 * scale), 6 * scale, 2, 0.14 * scale, 0.26);
   }
 
   grass(pos: THREE.Vector3, n: number) {
@@ -170,12 +171,17 @@ export class VFX {
       p.x += p.vx * dt; p.y = Math.max(0.03, p.y + p.vy * dt); p.z += p.vz * dt;
       p.rot += p.vr * dt;
     }
-    this.parts.forEach((p, i) => {
+    // written in place: hundreds of particles must not allocate every frame
+    for (let i = 0; i < this.parts.length; i++) {
+      const p = this.parts[i];
       const t = p.life / p.max;
-      this.aPos.set([p.x, p.y, p.z, p.size * (p.shape === 2 ? 1.3 - t * 0.3 : Math.min(1, t * 1.8))], i * 4);
-      this.aCol.set([p.color.r, p.color.g, p.color.b, p.shape], i * 4);
-      this.aRot.set([p.rot * (p.shape === 3 ? 0.3 : 1), p.shape === 3 ? 2 : 1], i * 2);
-    });
+      const o = i * 4;
+      this.aPos[o] = p.x; this.aPos[o + 1] = p.y; this.aPos[o + 2] = p.z;
+      this.aPos[o + 3] = p.size * (p.shape === 2 || p.shape === 6 ? 1.3 - t * 0.3 : Math.min(1, t * 1.8));
+      this.aCol[o] = p.color.r; this.aCol[o + 1] = p.color.g; this.aCol[o + 2] = p.color.b; this.aCol[o + 3] = p.shape;
+      this.aRot[i * 2] = p.rot * (p.shape === 3 ? 0.3 : 1);
+      this.aRot[i * 2 + 1] = p.shape === 3 ? 2 : 1;
+    }
     this.geo.instanceCount = this.parts.length;
     for (const n of ['aPos', 'aCol', 'aRot']) this.geo.getAttribute(n).needsUpdate = true;
 

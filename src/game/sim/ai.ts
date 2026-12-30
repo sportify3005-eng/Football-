@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BR, GW, HL, HW } from './ball';
+import { BR, GH, GW, HL, HW } from './ball';
 import { angDiff, DIFF, dist2, Match, Player } from './match';
 
 const v = new THREE.Vector3(), w = new THREE.Vector3();
@@ -105,6 +105,34 @@ function withBall(m: Match, p: Player, dt: number) {
   p.sprint = nd > 3.5 && p.stamina > 0.35;
 }
 
+/**
+ * Pick the save from the situation: height and lateral offset where the ball crosses the keeper,
+ * how hard it is struck, and whether it is a point-blank / one-on-one chance.
+ * lead = how long before arrival to commit; cover = offset the limbs already span.
+ */
+export function chooseSave(off: number, y: number, speed: number, close: boolean, left: boolean) {
+  const L = <A extends string>(a: A) => `${a}${left ? 'L' : 'R'}` as `${A}L` | `${A}R`;
+  const catchHigh = { type: 'catch', clip: 'catch', dur: 0.8, lead: 0.17, cover: 0, vmax: 3.5 } as const;
+  const catchLow = { type: 'catch', clip: 'catchLow', dur: 0.85, lead: 0.18, cover: 0, vmax: 3.5 } as const;
+  const tip = { type: 'tipHigh', clip: 'tipHigh', dur: 0.8, lead: 0.27, cover: 0.35, vmax: 6 } as const;
+  const kick = { type: 'kickSave', clip: L('kickSave'), dur: 0.5, lead: 0.13, cover: 0.85, vmax: 4.5 } as const;
+  const low = { type: 'diveLow', clip: L('diveLow'), dur: 1.1, lead: 0.3, cover: 1.35, vmax: 9 } as const;
+  if (off <= 0.45) {
+    if (y > 2.0) return tip;
+    if (speed > 22 || (close && speed > 18)) return { type: 'parry', clip: 'parry', dur: 0.58, lead: 0.15, cover: 0, vmax: 3 } as const;
+    return y < 0.8 ? catchLow : catchHigh;
+  }
+  if (off <= 1.5 || (close && y < 0.8 && off <= 1.75)) {
+    if (y > 1.9) return tip;
+    if (y < 0.75) return speed > 14 || close ? kick : off < 0.95 ? catchLow : low;
+    if (speed > 19 || close) return { type: 'parry', clip: L('parry'), dur: 0.54, lead: 0.15, cover: 0.75, vmax: 5 } as const;
+    return { type: 'handReach', clip: L('handReach'), dur: 0.56, lead: 0.17, cover: 0.85, vmax: 5.5 } as const;
+  }
+  if (y > 1.9 && off <= 2.2) return tip;
+  if (y < 0.95) return low;
+  return { type: 'dive', clip: L('dive'), dur: 1.36, lead: 0.34, cover: 1.45, vmax: 9.5 } as const;
+}
+
 function keeperThink(m: Match, gk: Player, dt: number) {
   const d = m.dirOf(gk.team);
   const goalX = -d * HL;
@@ -122,68 +150,34 @@ function keeperThink(m: Match, gk: Player, dt: number) {
   const toward = b.vel.x * -d;
   const ballSpeed = b.vel.length();
   if (toward > 7.5 && Math.abs(b.pos.x - goalX) < 25 && !gk.action && m.lastTouch?.team !== gk.team) {
+    if (gk.ai.react === 0) gk.ai.close = dist2(gk.pos, b.pos) < 9;
     gk.ai.react += dt;
     if (gk.ai.react >= diff.gkReact) {
       // where does it cross our plane?
       const t = Math.max(0, (gk.pos.x - b.pos.x) / b.vel.x);
-      if (t < 0.78) {
+      if (t < 1.15) {
         b.predict(t, w);
-        if (Math.abs(w.z) < GW + 0.9 && w.y < 3.35) {
-          gk.yaw = Math.atan2(d, 0);
-          const lx = Math.cos(gk.yaw), lz = -Math.sin(gk.yaw);
+        if (Math.abs(w.z) < GW + 0.55 && w.y < GH + 0.5) {
+          const yaw = Math.atan2(d, 0);
+          const lx = Math.cos(yaw), lz = -Math.sin(yaw);
           const off = (w.x - gk.pos.x) * lx + (w.z - gk.pos.z) * lz;
-          const absOff = Math.abs(off);
           const left = off >= 0;
-          const side = left ? 1 : -1;
-
-          // Pick FC Mobile–style athletic reaction based on lateral offset, height & shot power
-          let type: 'dive' | 'diveLow' | 'handReach' | 'tipHigh' | 'kickSave' | 'catch' | 'parry';
-          let clip: 'diveL' | 'diveR' | 'diveLowL' | 'diveLowR' | 'handReachL' | 'handReachR' | 'tipHigh' | 'kickSaveL' | 'kickSaveR' | 'catch' | 'catchLow' | 'parry' | 'parryL' | 'parryR';
-          let dur = 0.6;
-          let latSpeed = 0;
-
-          if (absOff <= 0.65) {
-            if (w.y < 0.7 && ballSpeed > 15) {
-              type = 'kickSave'; clip = left ? 'kickSaveL' : 'kickSaveR'; dur = 0.48;
-              latSpeed = Math.min(3.5, absOff / Math.max(0.14, t));
-            } else if (w.y > 1.85) {
-              type = 'tipHigh'; clip = 'tipHigh'; dur = 0.74;
-              latSpeed = Math.min(3.0, absOff / Math.max(0.16, t));
-            } else if (ballSpeed > 19) {
-              type = 'parry'; clip = 'parry'; dur = 0.58;
-            } else if (w.y < 0.95) {
-              type = 'catch'; clip = 'catchLow'; dur = 0.82;
-            } else {
-              type = 'catch'; clip = 'catch'; dur = 0.78;
-            }
-          } else if (absOff <= 1.65) {
-            // Within standing reach: use hand reach, side parry, kick save, or high tip instead of diving!
-            latSpeed = Math.min(6.4, Math.max(1.2, absOff - 0.55) / Math.max(0.14, t)) * diff.keeper;
-            if (w.y < 0.65 && ballSpeed > 14) {
-              type = 'kickSave'; clip = left ? 'kickSaveL' : 'kickSaveR'; dur = 0.48;
-            } else if (w.y < 0.78) {
-              type = 'diveLow'; clip = left ? 'diveLowL' : 'diveLowR'; dur = 0.98;
-              latSpeed = Math.min(7.5, Math.max(1.8, absOff - 0.65) / Math.max(0.15, t)) * diff.keeper;
-            } else if (w.y > 1.85) {
-              type = 'tipHigh'; clip = 'tipHigh'; dur = 0.74;
-              latSpeed = Math.min(5.2, absOff / Math.max(0.16, t)) * diff.keeper;
-            } else if (ballSpeed > 18.5) {
-              type = 'parry'; clip = left ? 'parryL' : 'parryR'; dur = 0.52;
-            } else {
-              type = 'handReach'; clip = left ? 'handReachL' : 'handReachR'; dur = 0.52;
-            }
-          } else {
-            // Wide corner shots: low collapsing dive or full-stretch flying dive
-            latSpeed = Math.min(9.5, Math.max(2.0, absOff - 0.95) / Math.max(0.16, t)) * diff.keeper;
-            if (w.y < 0.95) {
-              type = 'diveLow'; clip = left ? 'diveLowL' : 'diveLowR'; dur = 0.98;
-            } else {
-              type = 'dive'; clip = left ? 'diveL' : 'diveR'; dur = 1.24;
-            }
+          const plan = chooseSave(Math.abs(off), w.y, ballSpeed, gk.ai.close, left);
+          // too early to throw the body: shuffle across and stay balanced
+          if (t > plan.lead) {
+            const gap = w.z - gk.pos.z;
+            // inside standing reach he stays set and uses his hands; only wide balls need steps first
+            gk.want.set(0, Math.abs(gap) > 1.45 ? Math.sign(gap) * 0.6 * diff.keeper : 0);
+            gk.sprint = false;
+            gk.face = yaw;
+            return;
           }
-
-          gk.action = { type, clip, t: 0, dur, contact: 9, done: false, power: 0 };
-          gk.char.play(clip, 1, 0.05);
+          gk.yaw = yaw;
+          const need = Math.max(0, Math.abs(off) - plan.cover);
+          const latSpeed = Math.min(plan.vmax, need / Math.max(0.14, t)) * diff.keeper;
+          const side = left ? 1 : -1;
+          gk.action = { type: plan.type, clip: plan.clip, t: 0, dur: plan.dur, contact: 9, done: false, power: 0 };
+          gk.char.play(plan.clip, 1, 0.05);
           gk.vel.set(lx * latSpeed * side, 0, lz * latSpeed * side);
           gk.char.expression = 'strain';
           gk.want.set(0, 0);
@@ -195,6 +189,12 @@ function keeperThink(m: Match, gk: Player, dt: number) {
 
   if (gk.action) return;
   const bd = Math.hypot(b.pos.x - goalX, b.pos.z);
+  // keeper rush: close the angle on the carrier
+  if (m.gkRush && gk.team === m.humanTeam && m.owner && m.owner.team !== gk.team && Math.abs(m.owner.pos.x - goalX) < 15) {
+    steer(gk, m.owner.pos, true, 0.3);
+    gk.face = Math.atan2(b.pos.x - gk.pos.x, b.pos.z - gk.pos.z);
+    if (dist2(gk.pos, b.pos) >= 0.9) return;
+  }
   // sweep up loose balls in the box
   const inBox = Math.abs(b.pos.x - goalX) < 7.5 && Math.abs(b.pos.z) < 7;
   if (inBox && b.vel.length() < 9 && (!m.owner || (m.owner.team !== gk.team && dist2(m.owner.pos, gk.pos) < 4))) {
@@ -210,7 +210,7 @@ function keeperThink(m: Match, gk: Player, dt: number) {
         gk.action = { type: 'catch', clip: low ? 'catchLow' : 'catch', t: 0, dur: low ? 0.82 : 0.78, contact: 9, done: false, power: 0 };
         gk.char.play(low ? 'catchLow' : 'catch', 1.1);
         gk.stats.saves++;
-        if (victim && victim !== gk) m.knockDown(victim, gk.yaw, false);
+        if (victim && victim !== gk && dist2(gk.pos, victim.pos) < 0.95) m.knockDown(victim, gk.yaw, false);
         if (m.isHuman(gk)) m.controlled = gk;
         m.emit({ type: 'save', keeper: gk, pos: b.pos.clone(), catch: true });
       }
@@ -263,6 +263,9 @@ export function thinkAI(m: Match, dt: number) {
     second[t] = list[1]?.p ?? null;
   }
   const marked = new Set<Player>();
+  const helper = m.players
+    .filter((p) => p.team === m.humanTeam && !p.keeper && p !== human && !p.action)
+    .sort((a, c) => dist2(a.pos, b.pos) - dist2(c.pos, b.pos))[0];
 
   for (const p of m.players) {
     const isUser = p === human && p.team === m.humanTeam;
@@ -297,6 +300,18 @@ export function thinkAI(m: Match, dt: number) {
       // call for the ball when open
       if (owner && p.ai.calling <= 0 && (p.pos.x - owner.pos.x) * d > 3 && laneClear(m, owner.pos, p.pos, p.team) > 2.4 && Math.random() < dt * 0.9) p.ai.calling = 1.1;
       if (Math.hypot(p.want.x, p.want.y) < 0.2) p.face = Math.atan2(b.pos.x - p.pos.x, b.pos.z - p.pos.z);
+      continue;
+    }
+
+    // second defender on request: the closest free team-mate joins the press
+    if (m.secondPress && p.team === m.humanTeam && owner && owner.team !== p.team && p === helper) {
+      v.copy(owner.pos).addScaledVector(owner.vel, 0.25);
+      steer(p, v, true, 0.2);
+      if (dist2(p.pos, b.pos) < 1.6 && p.ai.react <= 0) {
+        p.ai.react = 0.7;
+        m.command(p, { type: 'tackle', power: 0.5, dir: V2(0, 0), age: 0 });
+      }
+      p.ai.react = Math.max(0, p.ai.react - dt);
       continue;
     }
 

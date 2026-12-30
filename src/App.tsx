@@ -256,7 +256,16 @@ export default function App() {
             </div>
             {card.sub && <div className="card-sub">{card.sub}</div>}
           </div>
-          {(card.kind === 'super' || card.kind === 'intro') && <div className="card-skip">PRESS ANY BUTTON TO SKIP</div>}
+          {(card.kind === 'super' || card.kind === 'intro' || card.kind === 'replay' || card.kind === 'goal') && (
+            <button
+              type="button"
+              className="card-skip"
+              onClick={() => engine?.skipCinematic()}
+              aria-label="Skip"
+            >
+              {card.kind === 'replay' ? 'SKIP REPLAY ›' : 'SKIP ›'}
+            </button>
+          )}
         </div>
       )}
 

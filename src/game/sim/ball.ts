@@ -5,6 +5,9 @@ export const HW = 17; // half width
 export const GW = 3.6; // goal half width
 export const GH = 2.55;
 export const GD = 1.9;
+/** the back netting slopes: deepest on the turf, shallower under the roof */
+export const GD_TOP = 1.35;
+export const netDepth = (y: number) => GD - (GD - GD_TOP) * Math.min(1, Math.max(0, y / GH));
 export const BR = 0.155;
 export const G = 14; // arcade gravity
 export const ROLL = 3.2;
@@ -18,6 +21,8 @@ export class Ball {
   events: BallEvent[] = [];
   quat = new THREE.Quaternion();
   private prev = new THREE.Vector3();
+  private axis = new THREE.Vector3();
+  private roll = new THREE.Quaternion();
 
   reset(x = 0, z = 0) {
     this.pos.set(x, BR, z);
@@ -33,8 +38,8 @@ export class Ball {
     const v = this.vel;
     const sp = Math.hypot(v.x, v.z);
     if (sp > 0.05) {
-      const axis = new THREE.Vector3(v.z, 0, -v.x).normalize();
-      this.quat.premultiply(new THREE.Quaternion().setFromAxisAngle(axis, (sp * dt) / BR * 0.55));
+      this.axis.set(v.z, 0, -v.x).normalize();
+      this.quat.premultiply(this.roll.setFromAxisAngle(this.axis, (sp * dt) / BR * 0.55));
     }
   }
 
@@ -114,10 +119,11 @@ export class Ball {
         v.multiplyScalar(0.22);
         this.spin.set(0, 0, 0);
       };
-      if (ax > HL + GD - BR) { p.x = sx * (HL + GD - BR); if (v.x * sx > 0) { v.x = -v.x * 0.5; soft(); } }
+      const back = HL + netDepth(p.y) - BR;
+      if (ax > back) { p.x = sx * back; if (v.x * sx > 0) { v.x = -v.x * 0.5; soft(); } }
       if (Math.abs(p.z) > GW - BR) { p.z = Math.sign(p.z) * (GW - BR); v.z = -v.z * 0.5; soft(); }
       if (p.y > GH - BR) { p.y = GH - BR; if (v.y > 0) { v.y = -v.y * 0.4; soft(); } }
-    } else if (ax > HL && ax < HL + GD) {
+    } else if (ax > HL && ax < HL + netDepth(p.y)) {
       // outside of the net
       if (Math.abs(p.z) < GW + BR && Math.abs(this.prev.z) >= GW && p.y < GH) { p.z = Math.sign(this.prev.z) * (GW + BR); v.z *= -0.2; v.x *= 0.4; }
       if (Math.abs(p.z) < GW && p.y < GH + BR && this.prev.y >= GH) { p.y = GH + BR; v.y = Math.abs(v.y) * 0.3; v.x *= 0.6; }
@@ -135,7 +141,11 @@ export class Ball {
         const sp = Math.hypot(vx, vz);
         const k = sp > 0 ? Math.max(0, sp - (ROLL + sp * 0.12) * h) / sp : 0;
         vx *= k; vz *= k; vy = 0;
-      } else vy -= G * h;
+      } else {
+        vy -= G * h;
+        const drag = 1 - h * 0.12;
+        vx *= drag; vy *= drag; vz *= drag;
+      }
       const ax = s.y * vz - s.z * vy, az = s.x * vy - s.y * vx;
       vx += ax * h * 0.11; vz += az * h * 0.11;
       x += vx * h; y += vy * h; z += vz * h;

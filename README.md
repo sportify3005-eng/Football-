@@ -31,3 +31,16 @@ node scripts/shots.mjs scripts/s-heroes.mjs shots 320 180      # hero powers and
 node scripts/shots.mjs scripts/s-input.mjs shots 640 360       # keyboard, CPU cost, draw stats
 TOUCH=1 node scripts/shots.mjs scripts/s-touch.mjs shots 844 390
 ```
+
+## Verification against the built file
+`npm run build` first, then (no dev server needed):
+
+```
+node scripts/verify.mjs scripts/s-clip.mjs shots        # CLIPS=a,b,c  ground-penetration audit
+SHEETS='name:clip@time@yaw[@low|face|chest|hand|knee@team.idx],...' node scripts/verify.mjs scripts/s-poses.mjs shots 400 450
+node scripts/verify.mjs scripts/s-logic.mjs shots       # save choice, tackle/slide threshold, AI soak
+node scripts/verify.mjs scripts/s-saves.mjs shots 640 360
+node scripts/verify.mjs scripts/s-world.mjs shots 960 540
+node scripts/verify.mjs scripts/s-ui.mjs shots          # TOUCH=1 PREFIX=m- ... 844 390
+node scripts/verify.mjs scripts/s-input2.mjs shots 640 360
+```

@@ -19,6 +19,8 @@ export interface Action {
   dir?: THREE.Vector2;
   superShot?: boolean;
   air?: boolean;
+  /** standing tackle: forward burst speed, scaled to the gap being closed */
+  lunge?: number;
 }
 
 export interface Stats { goals: number; shots: number; onTarget: number; passes: number; passOk: number; tackles: number; saves: number; assists: number }
@@ -44,7 +46,7 @@ export interface Player {
   superKeeperT: number;
   slowT: number;
   stats: Stats;
-  ai: { t: number; target: THREE.Vector3; run: number; calling: number; react: number; sprint: boolean };
+  ai: { t: number; target: THREE.Vector3; run: number; calling: number; react: number; sprint: boolean; close: boolean };
   celebrating: boolean;
 }
 
@@ -56,6 +58,20 @@ export interface Command {
 }
 
 export type Difficulty = 0 | 1 | 2;
+/** gap (m) under which a challenge stays on its feet, and the furthest a slide is offered */
+export const TACKLE_REACH = 2.25;
+export const SLIDE_REACH = 4.8;
+/** per-save hitbox: lateral limb reach, covered height band, and time for the limb to get there */
+const SAVE_BOX: Partial<Record<ActionType | 'none', { reach: number; lo: number; hi: number; out: number }>> = {
+  none: { reach: 0.3, lo: 0, hi: 2.3, out: 0.1 },
+  dive: { reach: 1.85, lo: 0.3, hi: 2.5, out: 0.24 },
+  diveLow: { reach: 1.75, lo: 0, hi: 1.35, out: 0.2 },
+  handReach: { reach: 1.25, lo: 0.4, hi: 2.1, out: 0.1 },
+  tipHigh: { reach: 0.75, lo: 1.2, hi: 3.05, out: 0.18 },
+  kickSave: { reach: 1.15, lo: 0, hi: 1.0, out: 0.08 },
+  catch: { reach: 0.3, lo: 0, hi: 2.2, out: 0.08 },
+  parry: { reach: 0.4, lo: 0.3, hi: 2.3, out: 0.12 },
+};
 export const DIFF = [
   { name: 'ROOKIE', react: 0.42, err: 2.2, press: 0.55, tackle: 0.35, keeper: 0.74, gkReact: 0.24, decide: 0.55 },
   { name: 'PRO', react: 0.26, err: 1.2, press: 0.8, tackle: 0.65, keeper: 0.88, gkReact: 0.15, decide: 0.32 },
@@ -107,6 +123,9 @@ export class Match {
   pendingSuper: Player | null = null;
   slow = 1;
   kickoffTeam: 0 | 1 = 0;
+  /** human is holding "second defender" / "keeper rush" */
+  secondPress = false;
+  gkRush = false;
   /** hero the human picked */
   captain: Player | null = null;
 
@@ -121,7 +140,7 @@ export class Match {
       pos: new THREE.Vector3(), vel: new THREE.Vector3(), yaw: 0, turnRate: 0,
       want: new THREE.Vector2(), sprint: false, face: null, action: null, stamina: 1, touchCd: 0, lock: 0, dashT: 0, superKeeperT: 0, slowT: 0,
       stats: { goals: 0, shots: 0, onTarget: 0, passes: 0, passOk: 0, tackles: 0, saves: 0, assists: 0 },
-      ai: { t: Math.random() * 0.3, target: new THREE.Vector3(), run: 0, calling: 0, react: 0, sprint: false },
+      ai: { t: Math.random() * 0.3, target: new THREE.Vector3(), run: 0, calling: 0, react: 0, sprint: false, close: false },
       celebrating: false,
     }));
     this.setupKickoff(0);
@@ -161,7 +180,9 @@ export class Match {
     this.ball.reset();
     this.owner = this.lastTouch = this.prevTouch = this.passTarget = null;
     this.buffer = null;
+    this.secondPress = this.gkRush = false;
     for (const p of this.players) {
+      p.ai.react = 0;
       this.home(p, p.pos);
       const d = this.dirOf(p.team);
       if (!p.keeper && p.pos.x * d > -1.5) p.pos.x = -d * (p.team === team ? 1.5 : 4);
@@ -225,9 +246,11 @@ export class Match {
     const ballD = dist2(p.pos, this.ball.pos);
     if (c.type === 'tackle' || c.type === 'slide') {
       if (this.owner === p) return false;
-      const to = v.subVectors(this.ball.pos, p.pos);
-      if (ballD < 4.5) p.yaw = Math.atan2(to.x, to.z);
-      if (c.type === 'tackle') this.startAction(p, 'tackle', 'tackle', { dur: 0.46, contact: 0.12, rate: 1.05 });
+      // one button for the human: stand-up tackle in close, slide only to cover real ground
+      const plan = this.tacklePlan(p);
+      const kind = c.type === 'tackle' && this.isHuman(p) ? plan.kind : c.type;
+      if (plan.gap < 6) p.yaw = Math.atan2(plan.aim.x - p.pos.x, plan.aim.z - p.pos.z);
+      if (kind === 'tackle') this.startAction(p, 'tackle', 'tackle', { dur: 0.48, contact: 0.14, rate: 1.05, lunge: THREE.MathUtils.clamp((plan.gap - 0.75) / 0.17, 1.5, 7.5) });
       else {
         this.startAction(p, 'slide', 'slide', { dur: 1.0, contact: 0.12 });
         p.vel.set(Math.sin(p.yaw) * 10.5, 0, Math.cos(p.yaw) * 10.5);
@@ -279,6 +302,18 @@ export class Match {
     else if (type === 'lob') this.startAction(p, type, 'lob', { ...act, dur: 0.62, contact: 0.22, rate: 1.2 });
     else this.startAction(p, type, 'pass', { ...act, dur: 0.38, contact: 0.14, rate: 1.15 });
     return true;
+  }
+
+  /** where the ball will be, how far away it is, and which challenge suits that gap */
+  tacklePlan(p: Player) {
+    const carrier = this.owner && this.owner.team !== p.team ? this.owner : null;
+    const aim = this.ball.pos.clone();
+    aim.addScaledVector(carrier ? carrier.vel : this.ball.vel, 0.14);
+    // nearest of now / shortly: anything already in reach must never trigger a slide
+    let gap = Math.min(dist2(p.pos, this.ball.pos), dist2(p.pos, aim));
+    if (carrier) gap = Math.min(gap, dist2(p.pos, carrier.pos));
+    const kind: 'tackle' | 'slide' = gap > TACKLE_REACH && gap <= SLIDE_REACH ? 'slide' : 'tackle';
+    return { kind, gap, aim };
   }
 
   pickTarget(p: Player, dir: THREE.Vector2, type: 'pass' | 'through' | 'lob') {
@@ -571,7 +606,7 @@ export class Match {
       this.ball.events.length = 0;
     }
     if (this.phase === 'play' && !this.keeperHold) {
-      this.keeperSaves();
+      this.keeperSaves(dt);
       this.control(dt);
       this.bounds();
     }
@@ -657,7 +692,7 @@ export class Match {
         p.vel.multiplyScalar(k);
         if (a.t < 0.6 && Math.random() < 0.5) this.emit({ type: 'grass', pos: p.pos.clone(), amount: 2 });
       } else if (a.type === 'fall' || a.type === 'stumble') p.vel.multiplyScalar(1 - dt * 4);
-      else if (a.type === 'dive' || a.type === 'diveLow') p.vel.multiplyScalar(1 - dt * (a.t < 0.42 ? 0.85 : 6));
+      else if (a.type === 'dive' || a.type === 'diveLow') p.vel.multiplyScalar(1 - dt * (a.t < (a.type === 'dive' ? 0.55 : 0.4) ? 0.85 : 7));
       else if (a.type === 'handReach' || a.type === 'tipHigh' || a.type === 'kickSave' || a.type === 'parry') p.vel.multiplyScalar(1 - dt * (a.t < 0.2 ? 1.8 : 6.5));
       else if (a.type === 'skill') {
         const d = a.dir!;
@@ -665,8 +700,9 @@ export class Match {
         p.vel.x += ((d.x || Math.sin(p.yaw)) * sp - p.vel.x) * dt * 8;
         p.vel.z += ((d.y || Math.cos(p.yaw)) * sp - p.vel.z) * dt * 8;
       } else p.vel.multiplyScalar(1 - dt * (a.air ? 2.5 : 6));
-      if ((a.type === 'tackle' && a.t < 0.2)) {
-        p.vel.set(Math.sin(p.yaw) * 5, 0, Math.cos(p.yaw) * 5);
+      if (a.type === 'tackle' && a.t < 0.19) {
+        const sp = a.lunge ?? 5;
+        p.vel.set(Math.sin(p.yaw) * sp, 0, Math.cos(p.yaw) * sp);
       }
       if (!a.done && a.t >= a.contact) {
         a.done = true;
@@ -722,7 +758,7 @@ export class Match {
 
   private tackleCheck(p: Player, a: Action) {
     const slide = a.type === 'slide';
-    if (a.t < 0.08 || a.t > (slide ? 0.6 : 0.24) || a.power < 0 || this.phase !== 'play') return;
+    if (a.t < 0.08 || a.t > (slide ? 0.6 : 0.27) || a.power < 0 || this.phase !== 'play') return;
     const fx = Math.sin(p.yaw), fz = Math.cos(p.yaw);
     const reach = slide ? 0.95 : 0.7;
     const foot = v.set(p.pos.x + fx * reach, 0, p.pos.z + fz * reach);
@@ -736,8 +772,9 @@ export class Match {
       this.owner = slide ? null : p;
       p.stats.tackles++;
       this.gain(p.team, 13);
-      if (victim) this.knockDown(victim, p.yaw, slide);
-      this.emit({ type: 'tackle', player: p, victim, pos: this.ball.pos.clone(), slide });
+      const hitVictim = victim && Math.min(dist2(foot, victim.pos), dist2(p.pos, victim.pos)) < (slide ? 0.92 : 0.78) ? victim : null;
+      if (hitVictim) this.knockDown(hitVictim, p.yaw, slide);
+      this.emit({ type: 'tackle', player: p, victim: hitVictim, pos: this.ball.pos.clone(), slide });
       return;
     }
     const body = this.players.find((o) => o.team !== p.team && !o.keeper && o.dashT <= 0 && dist2(foot, o.pos) < 0.65);
@@ -862,7 +899,7 @@ export class Match {
   /* ---------------------------------------------------------------- */
   /* Goalkeepers                                                       */
   /* ---------------------------------------------------------------- */
-  private keeperSaves() {
+  private keeperSaves(dt: number) {
     const b = this.ball;
     for (const gk of this.players) {
       if (!gk.keeper || gk.lock > 0) continue;
@@ -871,42 +908,33 @@ export class Match {
       if (Math.abs(b.pos.x - goalX) > 9 || Math.abs(b.pos.z) > 11) continue;
       const boost = gk.superKeeperT > 0;
       const actType = gk.action?.type;
-      const busy = gk.action && !['dive', 'diveLow', 'handReach', 'tipHigh', 'kickSave', 'catch', 'parry'].includes(actType!);
+      const busy = gk.action && !(actType! in SAVE_BOX);
       if (busy) continue;
-      const dx = b.pos.x - gk.pos.x, dz = b.pos.z - gk.pos.z;
       const lx = Math.cos(gk.yaw), lz = -Math.sin(gk.yaw);
       const actClip = gk.action?.clip ?? '';
-      let side = 0;
-      if (actClip.endsWith('L')) side = 1;
-      else if (actClip.endsWith('R')) side = -1;
-      const ramp = gk.action ? THREE.MathUtils.clamp(gk.action.t / 0.16, 0, 1) : 0;
-      const baseReach =
-        actType === 'dive' ? 1.95
-        : actType === 'diveLow' ? 1.75
-        : actType === 'handReach' ? 1.55
-        : actType === 'kickSave' ? 1.25
-        : actType === 'tipHigh' ? 1.0
-        : actType === 'parry' ? 1.05
-        : 0.45;
-      // hands/feet: a capsule from body centre toward the save side
-      const reach = (side !== 0 ? ramp * baseReach : baseReach * 0.4) * (boost ? 1.55 : 1);
-      const along = THREE.MathUtils.clamp((dx * lx + dz * lz) * side, 0, reach);
-      const ox = dx - lx * side * along, oz = dz - lz * side * along;
-      const horiz = Math.hypot(ox, oz);
-      const tall =
-        actType === 'tipHigh' ? 3.05
-        : actType === 'diveLow' ? 1.65
-        : actType === 'kickSave' ? 1.15
-        : actType === 'dive' ? 2.35
-        : 2.5;
-      const r = (boost ? 1.6 : 0.94) * gk.hero.height / 1.9;
+      const side = actClip.endsWith('L') ? 1 : actClip.endsWith('R') ? -1 : 0;
+      const box = (SAVE_BOX[actType ?? 'none'] ?? SAVE_BOX.none)!;
+      // the hitbox extends with the limb: nothing extra until the gloves are actually out
+      const ramp = gk.action ? THREE.MathUtils.clamp(gk.action.t / box.out, 0, 1) : 1;
+      const reach = (side !== 0 && actType === 'parry' ? 1.1 : box.reach) * ramp * (boost ? 1.55 : 1);
+      // swept test: fast shots must not tunnel between two steps
+      let horiz = 1e9;
+      for (let k = 0; k < 3; k++) {
+        const dx = b.pos.x - b.vel.x * dt * k * 0.5 - gk.pos.x, dz = b.pos.z - b.vel.z * dt * k * 0.5 - gk.pos.z;
+        const lat = dx * lx + dz * lz, fwd = dx * Math.sin(gk.yaw) + dz * Math.cos(gk.yaw);
+        const along = side !== 0 ? THREE.MathUtils.clamp(lat * side, 0, reach) * side : THREE.MathUtils.clamp(lat, -reach, reach);
+        horiz = Math.min(horiz, Math.hypot(lat - along, fwd * 1.1));
+      }
+      const dx = b.pos.x - gk.pos.x, dz = b.pos.z - gk.pos.z;
+      const r = ((boost ? 1.6 : 0.86) * gk.hero.height) / 1.9;
       const speed = b.vel.length();
       const incoming = b.vel.x * -d > 3;
-      if (horiz > r || b.pos.y > tall * (boost ? 1.2 : 1)) continue;
+      if (horiz > r || b.pos.y > box.hi * (boost ? 1.2 : 1) || (!boost && b.pos.y < box.lo)) continue;
+      // let the limb actually get there: hold the contact while the ball is still in front of the keeper
+      const ahead = dx * Math.sin(gk.yaw) + dz * Math.cos(gk.yaw);
+      if (gk.action && gk.action.t < box.out * 0.75 && ahead > 0.2) continue;
       if (this.owner === gk) continue;
-      const dist = this.owner ? 0 : 1;
       if (!incoming && (speed > 9 || (this.owner && this.owner.team !== gk.team && horiz > 0.6))) continue;
-      void dist;
       // outfield teammates' back-pass: just collect at feet
       if (this.lastTouch?.team === gk.team && speed < 16) continue;
       const shot = this.shotLive;
@@ -922,7 +950,11 @@ export class Match {
       const pos = b.pos.clone();
       gk.stats.saves++;
       this.gain(gk.team, 12);
-      const catchIt = boost || (speed < 21 && !shot?.super && Math.random() < 0.8);
+      const act = gk.action?.type;
+      const catchIt = boost || (!shot?.super && (
+        act === 'catch' ? speed < 25
+        : !act ? speed < 20 && Math.random() < 0.85
+        : (act === 'dive' || act === 'diveLow') && speed < 19 && Math.random() < 0.4));
       const latOff = dx * lx + dz * lz;
       const hitLeft = latOff >= 0;
       if (catchIt) {
@@ -930,18 +962,28 @@ export class Match {
         this.holdT = 0;
         this.owner = gk;
         if (!gk.action) {
-          const low = b.pos.y < 0.9;
-          this.startAction(gk, 'catch', low ? 'catchLow' : 'catch', { dur: low ? 0.82 : 0.78, contact: 9 });
+          const low = b.pos.y < 0.75;
+          this.startAction(gk, 'catch', low ? 'catchLow' : 'catch', { dur: low ? 0.85 : 0.8, contact: 9 });
         }
         if (this.isHuman(gk)) this.controlled = gk;
       } else {
+        // meet the ball with whatever is making the save
+        const kind = gk.action?.type;
+        const limb = kind === 'kickSave' ? (side > 0 ? 'lFoot' : 'rFoot') : kind === 'tipHigh' ? 'rHand' : side > 0 ? 'lHand' : side < 0 ? 'rHand' : kind === 'parry' ? 'gloves' : null;
+        if (limb && gk.action && gk.action.t > 0.08) {
+          gk.char.limbOffset(limb, v);
+          v.add(gk.pos);
+          if (v.distanceTo(b.pos) < 1) b.pos.lerp(v, 0.6);
+          b.pos.y = Math.max(BR, b.pos.y);
+        }
         const sideSign = Math.sign(b.pos.z - gk.pos.z) || 1;
+        const height = b.pos.y;
         b.vel.set(d * (3 + Math.random() * 5), 3 + Math.random() * 4, sideSign * (5 + Math.random() * 6));
-        if (b.pos.y > 1.7 && Math.random() < 0.6) b.vel.set(-d * 6, 9, sideSign * 4);
-        if (!gk.action) {
-          if (b.pos.y > 1.9) this.startAction(gk, 'tipHigh', 'tipHigh', { dur: 0.74, contact: 9 });
-          else if (b.pos.y < 0.65 && Math.abs(latOff) < 1.25) this.startAction(gk, 'kickSave', hitLeft ? 'kickSaveL' : 'kickSaveR', { dur: 0.48, contact: 9 });
-          else if (Math.abs(latOff) > 0.55) this.startAction(gk, 'handReach', hitLeft ? 'handReachL' : 'handReachR', { dur: 0.52, contact: 9 });
+        if (height > 1.7 && Math.random() < 0.6) b.vel.set(-d * 6, 9, sideSign * 4);
+        // a catch that could not hold on becomes a punch
+        if (!gk.action || gk.action.type === 'catch') {
+          if (height > 1.9) this.startAction(gk, 'tipHigh', 'tipHigh', { dur: 0.8, contact: 9 });
+          else if (Math.abs(latOff) > 0.55) this.startAction(gk, 'parry', hitLeft ? 'parryL' : 'parryR', { dur: 0.54, contact: 9 });
           else this.startAction(gk, 'parry', 'parry', { dur: 0.58, contact: 9 });
         }
         gk.lock = 0.5;
@@ -958,15 +1000,15 @@ export class Match {
     const gk = this.keeperHold!;
     this.holdT += dt;
     const fx = Math.sin(gk.yaw), fz = Math.cos(gk.yaw);
-    const diving = (gk.action?.type === 'dive' || gk.action?.type === 'diveLow') && gk.action.t < 0.88;
-    const reaching = gk.action?.type === 'handReach' && gk.action.t < 0.35;
-    const lowCatch = gk.action?.clip === 'catchLow' && gk.action.t < 0.45;
-    const side = gk.action?.clip?.endsWith('L') ? 1 : -1;
-    const lat = diving ? 1.28 : reaching ? 0.85 : 0;
-    const tx = gk.pos.x + fx * (lowCatch ? 0.55 : 0.45) + Math.cos(gk.yaw) * side * lat;
-    const tz = gk.pos.z + fz * (lowCatch ? 0.55 : 0.45) - Math.sin(gk.yaw) * side * lat;
-    const ty = diving ? (gk.action?.type === 'diveLow' ? 0.28 : 0.42) : lowCatch ? 0.58 : 1.15;
-    this.ball.pos.lerp(v.set(tx, ty, tz), Math.min(1, dt * 16));
+    // the ball lives between the gloves (lead glove while stretched out)
+    const act = gk.action;
+    const stretched = act && (((act.type === 'dive' || act.type === 'diveLow') && act.t < 0.9) || (act.type === 'handReach' && act.t < 0.4));
+    gk.char.limbOffset(stretched ? (act.clip.endsWith('L') ? 'lHand' : 'rHand') : 'gloves', v);
+    v.add(gk.pos);
+    v.x += fx * 0.1;
+    v.z += fz * 0.1;
+    v.y = Math.max(BR, v.y);
+    this.ball.pos.lerp(v, this.holdT < 0.1 ? Math.min(1, dt * 22) : 1);
     this.ball.vel.set(0, 0, 0);
     this.ball.spin.set(0, 0, 0);
     if (!gk.action) gk.face = Math.atan2(this.dirOf(gk.team), 0);

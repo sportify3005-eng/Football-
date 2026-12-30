@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Character } from './char/character';
+import { Character, handsFor } from './char/character';
 import { TEAMS } from './char/heroes';
 import { G_OUT, shared, toonMaterial } from './render/materials';
 import type { Pipeline } from './render/pipeline';
@@ -121,6 +121,7 @@ export class Viewer {
       if (this.anim === 'idle' || this.anim === 'hero') c.stance(p);
     }
     c.pose.set(p);
+    c.setHands(handsFor(this.anim));
     c.apply(p);
     c.expression =
       this.anim === 'hero' || this.anim === 'idle' ? 'neutral'
@@ -131,8 +132,9 @@ export class Viewer {
     const h = c.hero.height;
     const f = this.framing;
     const wide = ['diveL', 'diveR', 'diveLowL', 'diveLowR', 'slide', 'fall', 'bicycle', 'handReachL', 'handReachR', 'tipHigh'].includes(this.anim);
-    const ty = THREE.MathUtils.lerp(h * (wide ? 0.45 : 0.53), h * 0.935, f);
-    const fitH = THREE.MathUtils.lerp(h * (wide ? 1.85 : 1.33), h * 0.36, f);
+    const tall = ['celeb_skypoint', 'celeb_roar', 'celeb_backflip', 'celeb_kneeslide', 'header', 'throwin'].includes(this.anim);
+    const ty = THREE.MathUtils.lerp(h * (wide ? 0.45 : tall ? 0.62 : 0.53), h * 0.935, f);
+    const fitH = THREE.MathUtils.lerp(h * (wide ? 1.85 : tall ? 1.6 : 1.33), h * 0.36, f);
     let dist = fitH / 2 / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
     if (aspect < 0.9) dist *= 0.9 / aspect;
     this.camera.aspect = aspect;

@@ -240,7 +240,6 @@ function mouth(c: CanvasRenderingContext2D, h: Hero, expr: Expression) {
     c.beginPath(); c.moveTo(-22, -1); c.quadraticCurveTo(2, 5, 24, -5); c.stroke();
   } else if (expr === 'focus') {
     c.beginPath(); c.moveTo(-22, 3); c.quadraticCurveTo(0, -3, 22, 1); c.stroke();
-    c.lineWidth = 3; c.globalAlpha = 0.6; c.beginPath(); c.moveTo(-8, 15); c.lineTo(8, 15); c.stroke();
   } else if (expr === 'strain') {
     c.fillStyle = '#fff';
     c.beginPath(); c.moveTo(-32, -8); c.quadraticCurveTo(0, -16, 32, -9); c.lineTo(25, 15); c.quadraticCurveTo(0, 10, -26, 17); c.closePath(); c.fill(); c.stroke();
@@ -256,6 +255,11 @@ function mouth(c: CanvasRenderingContext2D, h: Hero, expr: Expression) {
   } else {
     c.beginPath(); c.moveTo(-22, 12); c.quadraticCurveTo(0, -14, 22, 9); c.quadraticCurveTo(0, 4, -22, 12); c.closePath();
     c.fillStyle = '#6a1535'; c.fill(); c.stroke();
+  }
+  // lower lip accent keeps closed mouths readable from the broadcast camera
+  if (expr === 'neutral' || expr === 'focus') {
+    c.strokeStyle = 'rgba(150,50,80,0.55)'; c.lineWidth = 3.5; c.globalAlpha = 1;
+    c.beginPath(); c.moveTo(-9, 13); c.quadraticCurveTo(1, 16, 11, 12); c.stroke();
   }
   c.restore();
 }
@@ -369,6 +373,8 @@ export function faceMaterial(h: Hero) {
         vec3 skinLit = uSkin;
         vec3 skinSh = uSkin * ramp(0.4, ${ROW.skin}.0);
         vec3 col = mix(skinLit, skinSh, shadow);
+        // one hard highlight band on the cheek that faces the key light
+        col = mix(col, col * vec3(1.07, 1.05, 1.02), step(0.91, hl) * (1.0 - shadow) * step(p.y, -0.012) * step(-0.075, p.y));
         if (vON.z > 0.2 && abs(p.x) < 0.085 && p.y < 0.06) {
           vec4 f = texture(uFace, vec2(p.x / 0.22 + 0.5, (p.y + 0.13) / 0.22));
           col = mix(col, f.rgb * mix(vec3(1.0), vec3(0.83, 0.74, 0.9), shadow), f.a);

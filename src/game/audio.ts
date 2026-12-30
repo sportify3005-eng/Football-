@@ -129,9 +129,15 @@ export class Sound {
   slide() {
     this.hiss(1400, 0.7, 0.4, 0.3, 0, 500);
   }
-  save() {
-    this.tone('square', 190, 70, 0.1, 0.25);
-    this.hiss(1100, 1, 0.14, 0.5);
+  /** a held catch is a soft leather thump; a punch clear cracks */
+  save(caught = false) {
+    if (caught) {
+      this.tone('sine', 130, 55, 0.14, 0.6);
+      this.hiss(520, 0.9, 0.09, 0.45, 0, undefined, 'lowpass');
+    } else {
+      this.tone('square', 190, 70, 0.1, 0.25);
+      this.hiss(1100, 1, 0.14, 0.5);
+    }
     this.cheer(0.5);
   }
   whistle(kind: 'start' | 'half' | 'end' | 'short') {

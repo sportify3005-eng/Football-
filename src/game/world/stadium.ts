@@ -1,15 +1,16 @@
 import * as THREE from 'three';
-import { GD, GH, GW, HL, HW } from '../sim/ball';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { GD, GD_TOP, GH, GW, HL, HW, netDepth } from '../sim/ball';
 import { G_OUT, outlineMaterial, rampTex, ROW, shared, toonMaterial } from '../render/materials';
 
 const rnd = (() => { let s = 12345; return () => ((s = (s * 16807) % 2147483647) / 2147483647); })();
 
 /** flat textured cel surface */
-function texMat(map: THREE.Texture, side: THREE.Side = THREE.FrontSide, wave = false) {
+function texMat(map: THREE.Texture, side: THREE.Side = THREE.FrontSide, wave = false, sheen = false) {
   return new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
     side,
-    uniforms: { map: { value: map }, uTime: shared.uTime, uWave: { value: wave ? 1 : 0 } },
+    uniforms: { map: { value: map }, uTime: shared.uTime, uWave: { value: wave ? 1 : 0 }, uSheen: { value: sheen ? 1 : 0 } },
     vertexShader: /* glsl */ `
       uniform float uTime, uWave; varying vec2 vUv; varying float vZ, vS;
       void main() {
@@ -32,9 +33,15 @@ function texMat(map: THREE.Texture, side: THREE.Side = THREE.FrontSide, wave = f
       }`,
     fragmentShader: /* glsl */ `
       ${G_OUT}
-      uniform sampler2D map; varying vec2 vUv; varying float vZ, vS;
+      uniform sampler2D map; uniform float uTime, uSheen; varying vec2 vUv; varying float vZ, vS;
       void main() {
         vec3 c = texture(map, vUv).rgb;
+        if (uSheen > 0.5) {
+          // LED perimeter: a slanted light bar sweeps across, pixel rows underneath
+          float sw = fract((vUv.x - vUv.y * 0.08) * 0.5 - uTime * 0.11);
+          if (sw < 0.05) c = mix(c, vec3(1.0), 0.28);
+          if (fract(vUv.y * 24.0) < 0.22) c *= 0.88;
+        }
         if (vS < -0.25) c *= vec3(0.7, 0.62, 0.86);
         outColor = vec4(c, 1.0);
         outNormal = vec4(0.5, 0.5, vZ / 250.0, 0.0);
@@ -95,11 +102,17 @@ function pitchMaterial() {
         float n = noise(p * 0.55) + noise(p * 2.1) * 0.5 + noise(p * 9.0) * 0.25;
         col = mix(col, col * vec3(0.86, 0.93, 0.95), step(1.05, n));
         col = mix(col, col * vec3(1.14, 1.09, 0.9), step(n, 0.55));
+        // short mown-blade strokes following each stripe's direction
+        vec2 cell = vec2(p.x * 7.0, p.y * 2.2 + hash(vec2(floor(p.x * 7.0), 3.0)) * 5.0);
+        float blade = step(0.86, hash(floor(cell))) * step(abs(fract(cell.x) - 0.5), 0.16) * step(fract(cell.y), 0.7);
+        col = mix(col, col * (stripe > 0.5 ? vec3(1.13, 1.1, 0.9) : vec3(0.84, 0.92, 0.95)), blade * step(fwidth(p.x * 7.0), 0.5));
         // worn patches: goalmouths and centre spot
         float wear = max(1.0 - length((a - vec2(HL - 1.8, 0.0)) * vec2(0.55, 0.3)), 1.0 - length(p) / 2.6);
         float wn = wear + (noise(p * 3.0) - 0.5) * 0.7;
         col = mix(col, vec3(0.55, 0.66, 0.28), step(0.28, wn));
         col = mix(col, vec3(0.68, 0.56, 0.30), step(0.62, wn));
+        // boot scuffs raked through the bare earth
+        col = mix(col, col * 0.82, step(0.4, wn) * step(0.72, noise(p * vec2(2.2, 9.0))));
         // markings
         float inside = step(a.x, HL + 0.07) * step(a.y, HW + 0.07);
         float l = line(box(p, vec2(0.0), vec2(HL, HW)), aa);
@@ -129,33 +142,77 @@ function netMaterial() {
   return new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
     side: THREE.DoubleSide,
-    uniforms: { uHit: { value: new THREE.Vector3() }, uAge: { value: 10 }, uStr: { value: 0 }, uSign: { value: 1 } },
+    uniforms: { uHit: { value: new THREE.Vector3() }, uAge: { value: 10 }, uStr: { value: 0 }, uTime: shared.uTime },
     vertexShader: /* glsl */ `
-      uniform vec3 uHit; uniform float uAge, uStr, uSign;
-      varying vec2 vUv; varying float vZ;
+      uniform vec3 uHit; uniform float uAge, uStr, uTime;
+      attribute vec3 aOut; attribute float aPin; attribute vec2 aEdge;
+      varying vec2 vUv, vEdge; varying float vZ, vWave, vShade;
       void main() {
-        vUv = uv;
+        vUv = uv; vEdge = aEdge;
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        vec3 n = normalize(mat3(modelMatrix) * normal);
         float d = distance(wp.xyz, uHit);
-        float w = exp(-d * d * 0.8) * uStr * exp(-uAge * 2.6) * cos(uAge * 17.0 - d * 3.0);
-        vec3 out_ = vec3(uSign, 0.0, 0.0) * step(0.5, abs(n.x)) + vec3(0.0, step(0.5, abs(n.y)), 0.0) + vec3(0.0, 0.0, sign(wp.z) * step(0.5, abs(n.z)));
-        wp.xyz += out_ * w * step(0.05, wp.y);
+        // punch: a deep pocket where the ball lands, then rings travelling out to the pinned edges
+        float env = uStr * exp(-uAge * 2.4);
+        float w = env * (exp(-d * d * 1.6) * 0.62 * cos(uAge * 15.0) + 0.24 * sin(d * 7.0 - uAge * 22.0) * exp(-d * 0.7) * step(d, uAge * 9.0));
+        float idle = sin(uTime * 1.3 + wp.z * 1.7 + wp.y * 2.1) * 0.008;
+        wp.xyz += aOut * (w + idle) * aPin;
+        vWave = w * aPin;
+        vShade = abs(aOut.x) > 0.5 ? 1.0 : abs(aOut.y) > 0.5 ? 0.9 : 0.78;
         vec4 mv = viewMatrix * wp; vZ = -mv.z;
         gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: /* glsl */ `
       ${G_OUT}
-      varying vec2 vUv; varying float vZ;
+      varying vec2 vUv, vEdge; varying float vZ, vWave, vShade;
       void main() {
-        vec2 g = abs(fract(vec2(vUv.x + vUv.y, vUv.x - vUv.y) * 0.5) - 0.5);
-        vec2 fw = fwidth(vec2(vUv.x + vUv.y, vUv.x - vUv.y) * 0.5);
-        float t = 0.055;
-        if (min(g.x / max(fw.x, 1e-4), g.y / max(fw.y, 1e-4)) > 0.7 && min(g.x, g.y) > t * 0.5) discard;
-        outColor = vec4(0.86, 0.92, 1.0, 1.0);
+        const float CELL = 0.19;
+        // diamond weave with knots; line width never drops below about a pixel
+        vec2 q = vec2(vUv.x + vUv.y, vUv.x - vUv.y) / (CELL * 1.414);
+        vec2 g = abs(fract(q) - 0.5);
+        vec2 fw = fwidth(q);
+        vec2 half_ = max(vec2(0.04), fw * 0.55);
+        bool cord = 0.5 - g.x < half_.x || 0.5 - g.y < half_.y;
+        bool knot = length(0.5 - g) < max(0.11, max(fw.x, fw.y));
+        // selvedge rope round every panel
+        vec2 e = min(vEdge, 1.0 - vEdge) / max(fwidth(vEdge), vec2(1e-5));
+        bool rope = min(e.x, e.y) < 1.4;
+        if (!cord && !knot && !rope) discard;
+        vec3 c = mix(vec3(0.62, 0.66, 0.92), vec3(0.95, 0.97, 1.0), step(0.85, vShade));
+        if (knot || rope) c = vec3(1.0);
+        if (vWave > 0.07) c = vec3(1.0, 0.95, 0.6);
+        outColor = vec4(c, 1.0);
         outNormal = vec4(0.5, 0.5, vZ / 250.0, 0.0);
       }`,
   });
+}
+
+/** draped net panel: f(u, v) gives the rest position; edges stay pinned to the frame */
+function netPanel(f: (u: number, v: number) => THREE.Vector3, out: THREE.Vector3, w: number, h: number) {
+  const nu = Math.ceil(w * 8), nv = Math.ceil(h * 8);
+  const pos: number[] = [], uv: number[] = [], edge: number[] = [], outs: number[] = [], pin: number[] = [], idx: number[] = [];
+  for (let j = 0; j <= nv; j++)
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu, v = j / nv;
+      const p = f(u, v);
+      pos.push(p.x, p.y, p.z);
+      uv.push(u * w, v * h);
+      edge.push(u, v);
+      outs.push(out.x, out.y, out.z);
+      pin.push(Math.sqrt(Math.max(0, Math.sin(Math.PI * u) * Math.sin(Math.PI * v))));
+    }
+  for (let j = 0; j < nv; j++)
+    for (let i = 0; i < nu; i++) {
+      const a = j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+      idx.push(a, b, d, a, d, c);
+    }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setAttribute('aEdge', new THREE.Float32BufferAttribute(edge, 2));
+  g.setAttribute('aOut', new THREE.Float32BufferAttribute(outs, 3));
+  g.setAttribute('aPin', new THREE.Float32BufferAttribute(pin, 1));
+  g.setIndex(idx);
+  return g;
 }
 
 /** a tiny cel spectator: torso, head, two raisable arms */
@@ -200,6 +257,10 @@ export class Stadium {
   group = new THREE.Group();
   private nets: THREE.ShaderMaterial[] = [];
   private crowdMat: THREE.ShaderMaterial;
+  private frames: THREE.Group[] = [];
+  private shakeSide = 0;
+  private shakeAmp = 0;
+  private shakeT = 0;
   private excite = 0.15;
   private target = 0.15;
 
@@ -250,47 +311,93 @@ export class Stadium {
   }
 
   private goals() {
-    const white = toonMaterial({ color: 0xffffff, rim: 0.4 });
-    const ink = outlineMaterial(0x1c0a30, 1.4);
+    const white = toonMaterial({ color: 0xf6f7ff, row: ROW.world, rim: 0.45, rimColor: 0x9fd8ff });
+    const steel = toonMaterial({ color: 0xaab2e0, row: ROW.world, rim: 0.4 });
+    const pad = toonMaterial({ color: 0xffd23f, row: ROW.fabric, rim: 0.3 });
+    const ink = outlineMaterial(0x1c0a30, 1.7);
     for (const s of [-1, 1]) {
-      const add = (geo: THREE.BufferGeometry, x: number, y: number, z: number, rx = 0) => {
-        for (const m of [white, ink]) {
-          const mesh = new THREE.Mesh(geo, m);
-          mesh.position.set(x, y, z);
-          mesh.rotation.x = rx;
-          this.group.add(mesh);
-        }
+      const frame = new THREE.Group();
+      this.group.add(frame);
+      this.frames.push(frame);
+      // parts are baked into one mesh per material (plus its ink hull) to keep draw calls flat
+      const parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
+      const add = (geo: THREE.BufferGeometry, mat: THREE.Material, pos: THREE.Vector3, quat = new THREE.Quaternion()) => {
+        geo.applyMatrix4(new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1)));
+        let list = parts.get(mat);
+        if (!list) parts.set(mat, (list = []));
+        list.push(geo);
       };
-      const post = new THREE.CylinderGeometry(0.085, 0.085, GH + 0.08, 12);
-      add(post, s * HL, GH / 2, GW);
-      add(post, s * HL, GH / 2, -GW);
-      add(new THREE.CylinderGeometry(0.085, 0.085, GW * 2 + 0.17, 12), s * HL, GH, 0, Math.PI / 2);
-      const back = new THREE.CylinderGeometry(0.035, 0.035, GH, 6);
-      add(back, s * (HL + GD), GH / 2, GW);
-      add(back, s * (HL + GD), GH / 2, -GW);
+      const up = new THREE.Vector3(0, 1, 0);
+      const tube = (a: THREE.Vector3, b: THREE.Vector3, r: number, mat: THREE.Material = white) => {
+        const d = b.clone().sub(a);
+        const len = d.length();
+        add(new THREE.CylinderGeometry(r, r, len, 12), mat, a.clone().add(b).multiplyScalar(0.5), new THREE.Quaternion().setFromUnitVectors(up, d.normalize()));
+      };
+      const P = (x: number, y: number, z: number) => new THREE.Vector3(s * x, y, z);
+      const ball = (p: THREE.Vector3, r: number, mat: THREE.Material = white) => add(new THREE.SphereGeometry(r, 14, 10), mat, p);
+      const top = HL + GD_TOP, base = HL + GD;
+      // face of goal
+      for (const z of [-GW, GW]) {
+        tube(P(HL, 0, z), P(HL, GH, z), 0.095);
+        ball(P(HL, GH, z), 0.122);
+        // padded foot sleeve and turf plate
+        tube(P(HL, 0.02, z), P(HL, 0.3, z), 0.114, pad);
+        tube(P(HL, 0, z), P(HL, 0.035, z), 0.17, steel);
+        // roof rail, sloping back stanchion, ground rail and diagonal brace
+        tube(P(HL, GH, z), P(top, GH, z), 0.045);
+        tube(P(top, GH, z), P(base, 0.05, z), 0.048);
+        tube(P(HL, 0.05, z), P(base, 0.05, z), 0.045, steel);
+        tube(P(HL, GH - 0.55, z), P(HL + 0.55, GH, z), 0.028, steel);
+        ball(P(top, GH, z), 0.072);
+        ball(P(base, 0.05, z), 0.072, steel);
+      }
+      tube(P(HL, GH, -GW), P(HL, GH, GW), 0.095);
+      tube(P(top, GH, -GW), P(top, GH, GW), 0.038);
+      tube(P(base, 0.05, -GW), P(base, 0.05, GW), 0.055, steel);
+      // pegs holding the net to the turf
+      for (let k = 1; k < 8; k++) {
+        const z = -GW + (k / 8) * GW * 2;
+        tube(P(base + 0.01, 0, z), P(base + 0.01, 0.11, z), 0.03, pad);
+      }
+
+      for (const [mat, list] of parts) {
+        const geo = mergeGeometries(list)!;
+        list.forEach((g) => g.dispose());
+        frame.add(new THREE.Mesh(geo, mat), new THREE.Mesh(geo, ink));
+      }
+
       const mat = netMaterial();
-      mat.uniforms.uSign.value = s;
       this.nets.push(mat);
-      const panel = (w: number, h: number, pos: THREE.Vector3, rot: THREE.Euler) => {
-        const geo = new THREE.PlaneGeometry(w, h, Math.ceil(w * 7), Math.ceil(h * 7));
-        const uv = geo.getAttribute('uv') as THREE.BufferAttribute;
-        for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * w * 4.2, uv.getY(i) * h * 4.2);
+      const drape = (u: number, v: number) => Math.sin(Math.PI * u) * Math.sin(Math.PI * v);
+      const panel = (geo: THREE.BufferGeometry) => {
         const m = new THREE.Mesh(geo, mat);
-        m.position.copy(pos);
-        m.rotation.copy(rot);
+        m.frustumCulled = false;
         this.group.add(m);
       };
-      panel(GW * 2, GH, new THREE.Vector3(s * (HL + GD), GH / 2, 0), new THREE.Euler(0, Math.PI / 2, 0));
-      panel(GD, GW * 2, new THREE.Vector3(s * (HL + GD / 2), GH, 0), new THREE.Euler(-Math.PI / 2, 0, 0));
-      for (const z of [-GW, GW]) panel(GD, GH, new THREE.Vector3(s * (HL + GD / 2), GH / 2, z), new THREE.Euler(0, 0, 0));
+      // back (sloped, sagging slightly inward), roof (sagging), two trapezoid sides
+      panel(netPanel((u, v) => P(HL + netDepth(v * GH) - drape(u, v) * 0.07, v * GH, (u * 2 - 1) * GW), P(1, 0, 0), GW * 2, GH));
+      panel(netPanel((u, v) => P(HL + u * GD_TOP, GH - drape(u, v) * 0.11, (v * 2 - 1) * GW), new THREE.Vector3(0, 1, 0), GD_TOP, GW * 2));
+      for (const z of [-GW, GW])
+        panel(netPanel((u, v) => P(HL + u * netDepth(v * GH), v * GH, z + Math.sign(z) * drape(u, v) * 0.05), new THREE.Vector3(0, 0, Math.sign(z)), GD, GH));
     }
   }
 
   netHit(pos: THREE.Vector3, speed: number) {
     const m = this.nets[pos.x < 0 ? 0 : 1];
+    // a later soft touch must not cancel the big punch still ringing
+    const strength = Math.min(1.15, 0.25 + speed * 0.04);
+    if (strength < m.uniforms.uStr.value * Math.exp(-m.uniforms.uAge.value * 2.4)) return;
     m.uniforms.uHit.value.copy(pos);
     m.uniforms.uAge.value = 0;
-    m.uniforms.uStr.value = Math.min(1.1, speed * 0.05);
+    m.uniforms.uStr.value = strength;
+  }
+
+  /** the woodwork rings: frame judders and the net shivers from the point of impact */
+  postHit(pos: THREE.Vector3, speed: number) {
+    this.shakeSide = pos.x < 0 ? 0 : 1;
+    this.shakeAmp = Math.min(0.05, speed * 0.0028);
+    this.shakeT = 0;
+    this.netHit(pos, speed * 0.45);
   }
 
   private crowdMaterial() {
@@ -317,6 +424,9 @@ export class Stadium {
           if (aPart > 0.5 && aPart < 1.5) vCol = mix(vec3(1.0, 0.78, 0.62), vec3(0.55, 0.32, 0.22), step(0.7, ph));
           if (aPart > 3.5) vCol = ph < 0.3 ? vec3(0.12, 0.06, 0.2) : ph < 0.55 ? vec3(0.9, 0.6, 0.15) : ph < 0.75 ? shirt * 0.6 : vec3(0.35, 0.12, 0.1);
           vL = dot(normal, normalize(vec3(0.3, 0.7, 0.6)));
+          // phone flashes pop around the stands, more of them when the crowd is up
+          float fl = fract(sin(float(gl_InstanceID) * 78.233 + floor(uTime * 7.0 + ph * 5.0) * 3.17) * 43758.5453);
+          if (aPart > 0.5 && aPart < 1.5 && fl > 0.9992 - uExcite * 0.004) { vCol = vec3(2.2); vL = 1.0; }
           vec4 mv = modelViewMatrix * vec4(p, 1.0); vZ = -mv.z;
           gl_Position = projectionMatrix * mv;
         }`,
@@ -439,7 +549,7 @@ export class Stadium {
       ['ORBITRON', '#1668ff', '#ffffff', '#19e0ff'],
       ['YUME BANK', '#8a4fff', '#fff6c2', '#2b1450'],
     ];
-    const mats = brands.map((b) => texMat(board(...b)));
+    const mats = brands.map((b) => texMat(board(...b), THREE.FrontSide, false, true));
     const geo = new THREE.PlaneGeometry(5.2, 0.95);
     const back = toonMaterial({ color: 0x1d1248, rim: 0 });
     const place = (x: number, z: number, yaw: number, i: number) => {
@@ -464,6 +574,26 @@ export class Stadium {
   private lights() {
     const steel = toonMaterial({ color: 0x4a3a8a, rim: 0.6, rimColor: 0xff9ad0 });
     const lamp = toonMaterial({ color: 0xfffbe0, emissive: 1, rim: 0 });
+    // banded star flare: hard rays, no soft bloom
+    const glare = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      side: THREE.DoubleSide,
+      uniforms: { uTime: shared.uTime },
+      vertexShader: `varying vec2 vP; varying float vZ; void main(){ vP = uv * 2.0 - 1.0; vec4 mv = modelViewMatrix * vec4(position,1.0); vZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: /* glsl */ `
+        ${G_OUT}
+        uniform float uTime; varying vec2 vP; varying float vZ;
+        void main() {
+          vec2 a = abs(vP);
+          float pulse = 0.93 + 0.07 * sin(uTime * 2.0);
+          float ray = step(a.y, 0.012 * (1.0 - a.x / pulse)) + step(a.x, 0.009 * (1.0 - a.y / (pulse * 0.6)));
+          vec2 d = vec2(a.x + a.y, abs(a.x - a.y));
+          ray += step(d.y, 0.008 * (1.0 - d.x / 0.55));
+          if (ray <= 0.0) discard;
+          outColor = vec4(1.0, 0.96, 0.82, 1.0);
+          outNormal = vec4(0.5, 0.5, vZ / 250.0, 0.0);
+        }`,
+    });
     for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
       const x = sx * (HL + 14), z = sz * (HW + 14);
       const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.55, 24, 8), steel);
@@ -481,6 +611,10 @@ export class Stadium {
         bulbs.setMatrixAt(i, d.matrix);
       }
       head.add(bulbs);
+      const star = new THREE.Mesh(new THREE.PlaneGeometry(13, 13), glare);
+      star.position.z = 0.6;
+      star.frustumCulled = false;
+      head.add(star);
       this.group.add(head);
     }
   }
@@ -548,5 +682,8 @@ export class Stadium {
     this.excite += (this.target - this.excite) * dt * 0.45;
     this.crowdMat.uniforms.uExcite.value = this.excite;
     for (const n of this.nets) n.uniforms.uAge.value += dt;
+    this.shakeT += dt;
+    const wob = this.shakeAmp * Math.exp(-this.shakeT * 6) * Math.sin(this.shakeT * 48);
+    this.frames.forEach((f, i) => (f.position.x = i === this.shakeSide ? wob : 0));
   }
 }

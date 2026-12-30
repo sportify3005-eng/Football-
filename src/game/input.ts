@@ -36,6 +36,9 @@ export class Input {
     this.keys.clear();
     this.down.clear();
     this.touch.clear();
+    this.pad.clear();
+    this.releasedQ.clear();
+    this.touchStick = { x: 0, y: 0 };
   };
 
   constructor() {
@@ -64,6 +67,13 @@ export class Input {
       this.touch.add(b);
       this.press(b);
     } else if (!on && this.touch.delete(b)) this.release(b);
+  }
+
+  /** the on-screen controls can unmount mid-press (pause, goal, rotate): never leave a button stuck */
+  releaseTouch() {
+    for (const b of this.touch) this.down.delete(b);
+    this.touch.clear();
+    this.touchStick = { x: 0, y: 0 };
   }
 
   poll() {

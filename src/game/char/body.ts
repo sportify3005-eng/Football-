@@ -132,6 +132,17 @@ export function buildBodyGeometry(h: Hero, rig: Rig, keeper: boolean, cell: numb
   const part = new Float32Array(n * 3); // armness, armT, sideness
   const ink = new Float32Array(n);
   const dist = new Float32Array(19);
+  const J = rig.joints;
+  const near = (j: number, x: number, y: number, z: number, r: number) =>
+    Math.max(0, 1 - Math.hypot(x - J[j][0], y - J[j][1], z - J[j][2]) / r);
+  const jointSigma = (i: number, x: number, y: number, z: number) => {
+    const limb = i >= 13 || (i >= 6 && i <= 8) || (i >= 10 && i <= 12);
+    let s = limb ? 0.016 : 0.026;
+    s += 0.022 * Math.max(near(B.lShin, x, y, z, 0.15), near(B.rShin, x, y, z, 0.15));
+    s += 0.01 * Math.max(near(B.lFore, x, y, z, 0.11), near(B.rFore, x, y, z, 0.11));
+    s += 0.024 * Math.max(near(B.lUpper, x, y, z, 0.17), near(B.rUpper, x, y, z, 0.17));
+    return s;
+  };
   for (let v = 0; v < n; v++) {
     const x = m.positions[v * 3], y = Math.max(m.positions[v * 3 + 1], 0.004), z = m.positions[v * 3 + 2];
     m.positions[v * 3 + 1] = y;
@@ -148,7 +159,9 @@ export function buildBodyGeometry(h: Hero, rig: Rig, keeper: boolean, cell: numb
     const list: [number, number][] = [];
     for (let i = 0; i < 19; i++) {
       if (dist[i] > 1e8) continue;
-      const sig = i >= 13 || (i >= 6 && i <= 8) || i >= 10 ? 0.016 : 0.026;
+      // widen the weight falloff around the big hinges so raised arms and folded knees
+      // bend as rounded joints instead of creasing to a point
+      const sig = jointSigma(i, x, y, z);
       const w = Math.exp(-(dist[i] - dmin) / sig);
       if (w > 0.01) list.push([i, w]);
     }
@@ -225,8 +238,8 @@ export function kitDecal(h: Hero, t: Team, keeper: boolean) {
   };
   text(h.short, 256, 120, 74, 420);
   text(String(h.num), 252, 315, 290, 340);
-  drawCrest(c, t.id, 512 + 362, 140, 50, hex(acc), hex(main));
-  text(String(h.num), 512 + 176, 150, 84, 120);
+  drawCrest(c, t.id, 512 + 362, 138, 60, hex(acc), hex(main));
+  text(String(h.num), 512 + 170, 146, 100, 130);
   text(t.tag, 512 + 256, 300, 80, 280);
   const tex = new THREE.CanvasTexture(cv);
   tex.anisotropy = 4;
@@ -344,6 +357,8 @@ export function bodyMaterial(h: Hero, t: Team, rig: Rig, keeper: boolean, cloth:
               col = mix(col, d.rgb, d.a);
             }
           }
+          // side panels carry the trim down the ribs
+          if (uKit.z < 0.5 && abs(bn.x) > 0.93 && abs(p.z) < 0.022 && ax > 0.09 && p.y < 1.29 + dh) col = uAccent;
           // collar + neck
           if (p.y > neckY - 0.022 && ax < 0.085) col = uAccent;
           line = step(abs(p.y - (neckY - 0.022)), 0.0024) * step(ax, 0.085);
@@ -377,7 +392,10 @@ export function bodyMaterial(h: Hero, t: Team, rig: Rig, keeper: boolean, cloth:
           col = uSocks; row = ${ROW.fabric}.0;
           if (p.y > uL.z - 0.03) col = uAccent;
           if (abs(p.y - (uL.z - 0.052)) < 0.009) col = uAccent;
-          line = step(uL.z - 0.0045, p.y);
+          // ribbed cuff and a crisp seam under the sock band
+          if (p.y > uL.z - 0.03) line += step(0.72, fract(atan(ax - 0.098, p.z) * 5.5)) * 0.55;
+          line = max(line, step(uL.z - 0.0045, p.y));
+          line += step(abs(p.y - 0.135), 0.0025);
         } else {
           col = uBoots; row = ${ROW.boot}.0; boot = 1.0;
           float sw = p.y - 0.052 - (p.z - 0.02) * 0.34 + sin(p.z * 32.0) * 0.007;
@@ -385,6 +403,9 @@ export function bodyMaterial(h: Hero, t: Team, rig: Rig, keeper: boolean, cloth:
           if (p.z < -0.045) col = uElem;
           if (p.y < 0.026) col = vec3(0.13, 0.07, 0.24);
           line = step(0.113, p.y) + step(abs(p.y - 0.027), 0.0024);
+          // laces across the instep, and studs along the sole
+          if (bn.y > 0.45 && p.z > 0.012 && p.z < 0.092 && abs(ax - 0.098) < 0.021) line += step(0.6, fract(p.z * 52.0));
+          if (p.y < 0.016 && fract(p.z * 24.0) > 0.55) col = vec3(0.85, 0.88, 1.0);
         }
 
         vec3 N = normalize(vWN);
@@ -492,50 +513,47 @@ export class MeshBuilder {
   }
 }
 
-export function buildHands(h: Hero, t: Team, rig: Rig, keeper: boolean) {
+export type HandShape = 'relax' | 'open' | 'fist' | 'point';
+/** [proximal, distal] curl angles in radians */
+const CURL: Record<HandShape, [number, number]> = { relax: [0.32, 0.85], open: [0.1, 0.34], fist: [1.5, 2.95], point: [1.5, 2.95] };
+
+export function buildHands(h: Hero, t: Team, rig: Rig, keeper: boolean, shapes: [HandShape, HandShape] = ['relax', 'relax']) {
   const mb = new MeshBuilder();
   const skin = new THREE.Color(keeper ? t.gkAccent : h.skin);
   const palmC = keeper ? new THREE.Color(0xffffff) : skin;
-  const k = (keeper ? 1.5 : 1.04) * (0.5 + h.bulk * 0.5);
+  const cuff = new THREE.Color(keeper ? t.gkShirt : t.accent);
+  const k = (keeper ? 1.42 : 1.04) * (0.5 + h.bulk * 0.5);
   for (const s of [1, -1]) {
+    const shape = keeper ? 'open' : shapes[s > 0 ? 0 : 1];
     const bone = s > 0 ? B.lHand : B.rHand;
     const W = new THREE.Vector3(...rig.joints[bone]);
     const d = new THREE.Vector3(s * Math.sin(ARM_A), -Math.cos(ARM_A), 0);
     const inward = new THREE.Vector3(-s * Math.cos(ARM_A), -Math.sin(ARM_A), 0);
     const z = new THREE.Vector3(0, 0, 1);
-    if (keeper) {
-      // Goalkeeper gloves: palm angled ~40° forward-and-inward for a natural catching posture across all animations
-      const palmN = new THREE.Vector3().addScaledVector(inward, 0.766).addScaledVector(z, 0.643).normalize();
-      const palmW = new THREE.Vector3().addScaledVector(z, 0.766).addScaledVector(inward, -0.643).normalize();
-      const at = (along: number, wide = 0, fwd = 0) => W.clone().addScaledVector(d, along * k).addScaledVector(palmW, wide * k).addScaledVector(palmN, fwd * k);
-      mb.tube([at(-0.012), at(0.022, 0, 0.002), at(0.058, 0, 0.004), at(0.084, 0, 0.006)], [0.025, 0.037, 0.041, 0.034], [0.019, 0.022, 0.017, 0.012], palmN, 10, { bone, color: palmC });
-      const lens = [0.064, 0.074, 0.07, 0.054];
-      for (let f = 0; f < 4; f++) {
-        const ww = 0.029 - f * 0.0195;
-        const L = lens[f];
-        const curl = 0.28;
-        const p0 = at(0.076, ww, 0.004);
-        const p1 = at(0.076 + L * 0.5, ww * 1.08, 0.006 + 0.012 * curl);
-        const p2 = at(0.076 + L * (1 - curl * 0.18), ww * 1.12, 0.008 + 0.036 * curl);
-        mb.tube([p0, p1, p2], [0.0103, 0.0095, 0.0068], [0.0103, 0.0095, 0.0068], palmN, 6, { bone, color: skin });
-      }
-      mb.tube([at(0.012, 0.028, 0.006), at(0.048, 0.052, 0.018), at(0.074, 0.056, 0.032)], [0.016, 0.0125, 0.0085], [0.015, 0.012, 0.0085], palmN, 7, { bone, color: skin });
-    } else {
-      const at = (along: number, zz = 0, inw = 0) => W.clone().addScaledVector(d, along * k).addScaledVector(z, zz * k).addScaledVector(inward, inw * k);
-      // palm: wide in z, thin across
-      mb.tube([at(-0.012), at(0.022, 0, 0.002), at(0.058, 0, 0.004), at(0.084, 0, 0.006)], [0.025, 0.037, 0.041, 0.034], [0.019, 0.022, 0.017, 0.012], inward, 10, { bone, color: palmC });
-      const lens = [0.064, 0.074, 0.07, 0.054];
-      for (let f = 0; f < 4; f++) {
-        const zz = 0.029 - f * 0.0195;
-        const L = lens[f];
-        const curl = 0.75 + f * 0.15;
-        const p0 = at(0.076, zz, 0.004);
-        const p1 = at(0.076 + L * 0.5, zz * 1.08, 0.006 + 0.012 * curl);
-        const p2 = at(0.076 + L * (1 - curl * 0.18), zz * 1.12, 0.008 + 0.036 * curl);
-        mb.tube([p0, p1, p2], [0.0103, 0.0095, 0.0068], [0.0103, 0.0095, 0.0068], inward, 6, { bone, color: skin });
-      }
-      mb.tube([at(0.012, 0.028, 0.006), at(0.048, 0.052, 0.018), at(0.074, 0.056, 0.032)], [0.016, 0.0125, 0.0085], [0.015, 0.012, 0.0085], inward, 7, { bone, color: skin });
+    // keeper gloves angle the palm forward-and-inward; outfield palms face the thigh
+    const palmN = keeper ? new THREE.Vector3().addScaledVector(inward, 0.766).addScaledVector(z, 0.643).normalize() : inward;
+    const palmW = keeper ? new THREE.Vector3().addScaledVector(z, 0.766).addScaledVector(inward, -0.643).normalize() : z;
+    const at = (along: number, wide = 0, fwd = 0) => W.clone().addScaledVector(d, along * k).addScaledVector(palmW, wide * k).addScaledVector(palmN, fwd * k);
+    if (keeper) mb.tube([at(-0.034), at(-0.002), at(0.016)], [0.0245, 0.0285, 0.027], [0.022, 0.026, 0.023], palmN, 10, { bone, color: cuff });
+    mb.tube([at(-0.012), at(0.022, 0, 0.002), at(0.058, 0, 0.004), at(0.084, 0, 0.006)], [0.025, 0.037, 0.041, 0.034], [0.019, 0.022, 0.017, 0.012], palmN, 10, { bone, color: palmC });
+    const lens = [0.064, 0.074, 0.07, 0.054];
+    for (let f = 0; f < 4; f++) {
+      const ww = 0.029 - f * 0.0195;
+      const half = lens[f] * 0.52;
+      const straight = shape === 'point' && f === 0;
+      const [c1, c2] = straight ? [0, 0.04] : CURL[shape];
+      const spread = shape === 'open' || keeper ? 0.12 : 0.06;
+      const extra = shape === 'relax' ? f * 0.1 : 0;
+      const p0 = at(0.076, ww, 0.004);
+      const p1 = at(0.076 + half * Math.cos(c1 + extra), ww * (1 + spread * 0.6), 0.004 + half * Math.sin(c1 + extra));
+      const len2 = straight ? half * 1.15 : half;
+      const p2 = at(0.076 + half * Math.cos(c1 + extra) + len2 * Math.cos(c2 + extra), ww * (1 + spread), 0.004 + half * Math.sin(c1 + extra) + len2 * Math.sin(c2 + extra));
+      const r = keeper ? 1.08 : 1;
+      mb.tube([p0, p1, p2], [0.0103 * r, 0.0096 * r, 0.0072 * r], [0.0103 * r, 0.0096 * r, 0.0072 * r], palmN, 6, { bone, color: keeper && f % 2 === 0 ? palmC : skin });
     }
+    const closed = shape === 'fist' || shape === 'point';
+    if (closed) mb.tube([at(0.012, 0.028, 0.006), at(0.052, 0.044, 0.022), at(0.078, 0.016, 0.036)], [0.016, 0.0125, 0.0085], [0.015, 0.012, 0.0085], palmN, 7, { bone, color: skin });
+    else mb.tube([at(0.012, 0.028, 0.006), at(0.048, 0.052, 0.018), at(0.074, 0.056, 0.032)], [0.016, 0.0125, 0.0085], [0.015, 0.012, 0.0085], palmN, 7, { bone, color: skin });
   }
   const g = mb.build(true);
   g.setAttribute('aInk', new THREE.Float32BufferAttribute(new Float32Array(mb.bone.length).fill(1), 1));
